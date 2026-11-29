@@ -44,6 +44,7 @@ import { AssetPickerModal, type InsertAssetPayload } from "@/components/canvas/a
 import { VideoBatchDownloadModal } from "@/components/canvas/video-batch-download-modal";
 import { MuseVideoPromptModal } from "@/components/canvas/muse-video-prompt-modal";
 import { CanvasMuseChatModal } from "@/components/canvas/canvas-muse-chat-modal";
+import { CanvasEcommerceVideoModal } from "@/components/canvas/canvas-ecommerce-video-modal";
 import { VideoDirectorDrawer } from "@/components/canvas/video-director-drawer";
 import { extractAiPromptForGeneration, type DirectorStructuredWorkflow } from "@/lib/video-director-prompt";
 import { CanvasSidePanel } from "@/components/canvas/canvas-side-panel";
@@ -259,6 +260,8 @@ function InfiniteCanvasPage() {
     const [assetPickerOpen, setAssetPickerOpen] = useState(false);
     const [museChatNodeId, setMuseChatNodeId] = useState<string | null>(null);
     const [museChatSending, setMuseChatSending] = useState(false);
+    const [ecommerceModalOpen, setEcommerceModalOpen] = useState(false);
+    const [ecommerceEditingNodeId, setEcommerceEditingNodeId] = useState<string | null>(null);
     const [assetPickerTargetNodeId, setAssetPickerTargetNodeId] = useState<string | null>(null);
     const [directorOpen, setDirectorOpen] = useState(false);
     const [promptLibraryOpen, setPromptLibraryOpen] = useState(false);
@@ -4482,6 +4485,10 @@ function InfiniteCanvasPage() {
                     onGenerate={handleGenerateNode}
                     onRegenerateInPlace={handleRegenerateVideoInPlace}
                     onOpenMuseChat={(nodeId) => setMuseChatNodeId(nodeId)}
+                    onEditEcommerceVideo={(nodeId) => {
+                        setEcommerceEditingNodeId(nodeId);
+                        setEcommerceModalOpen(true);
+                    }}
                     onStop={confirmStopGeneration}
                     onDisconnectReference={disconnectNodeReference}
                     onStartReferenceSelection={startNodeReferenceSelection}
@@ -4788,6 +4795,10 @@ function InfiniteCanvasPage() {
                     showImageInfo={showImageInfo}
                     onAddImage={() => createNode(CanvasNodeType.Image)}
                     onAddVideo={() => createNode(CanvasNodeType.Video)}
+                    onOpenEcommerceVideo={() => {
+                        setEcommerceEditingNodeId(null);
+                        setEcommerceModalOpen(true);
+                    }}
                     onAddAudio={() => createNode(CanvasNodeType.Audio)}
                     onAddText={() => createNode(CanvasNodeType.Text)}
                     onAddConfig={() => createNode(CanvasNodeType.Config)}
@@ -5194,6 +5205,105 @@ function InfiniteCanvasPage() {
                     sending={museChatSending}
                     onClose={() => setMuseChatNodeId(null)}
                     onSend={handleMuseFollowup}
+                />
+                <CanvasEcommerceVideoModal
+                    open={ecommerceModalOpen}
+                    canvasNodes={nodes}
+                    initialSelectedNodeIds={Array.from(selectedNodeIds)}
+                    editingNode={ecommerceEditingNodeId ? nodes.find((n) => n.id === ecommerceEditingNodeId) || null : null}
+                    onClose={() => {
+                        setEcommerceModalOpen(false);
+                        setEcommerceEditingNodeId(null);
+                    }}
+                    onComplete={async ({ title, videoUrl, videoBlob, aspectRatio, projectState, editingNodeId }) => {
+                        const stored = await storeGeneratedVideo({ blob: videoBlob, url: videoUrl, mimeType: "video/mp4" });
+                        if (editingNodeId) {
+                            const newSlotId = nanoid();
+                            setNodes((prev) =>
+                                prev.map((item) => {
+                                    if (item.id !== editingNodeId) return item;
+                                    const existingVideos = item.metadata?.videos?.length
+                                        ? item.metadata.videos
+                                        : item.metadata?.content
+                                          ? [
+                                                {
+                                                    id: item.metadata.primaryVideoId || nanoid(),
+                                                    status: NODE_STATUS_SUCCESS,
+                                                    content: item.metadata.content,
+                                                    storageKey: item.metadata.storageKey,
+                                                    naturalWidth: item.metadata.naturalWidth || item.width,
+                                                    naturalHeight: item.metadata.naturalHeight || item.height,
+                                                    bytes: item.metadata.bytes || 0,
+                                                    mimeType: item.metadata.mimeType || "video/mp4",
+                                                },
+                                            ]
+                                          : [];
+                                    const newEntry = {
+                                        id: newSlotId,
+                                        status: NODE_STATUS_SUCCESS,
+                                        content: stored.url,
+                                        storageKey: stored.storageKey,
+                                        naturalWidth: stored.width || item.width,
+                                        naturalHeight: stored.height || item.height,
+                                        bytes: stored.bytes,
+                                        mimeType: stored.mimeType || "video/mp4",
+                                    };
+                                    return {
+                                        ...item,
+                                        title,
+                                        metadata: {
+                                            ...item.metadata,
+                                            ...videoMetadata(stored),
+                                            videos: [...existingVideos, newEntry],
+                                            primaryVideoId: newSlotId,
+                                            ecommerceProject: projectState,
+                                        },
+                                    };
+                                }),
+                            );
+                            setExpandedBatchNodeIds((current) => new Set(current).add(editingNodeId));
+                            return;
+                        }
+                        const spec = nodeSizeFromRatio(aspectRatio, NODE_DEFAULT_SIZE[CanvasNodeType.Video].width, NODE_DEFAULT_SIZE[CanvasNodeType.Video].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
+                        const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
+                        const newId = `video-ecom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+                        const slotId = nanoid();
+                        const newNode: CanvasNodeData = {
+                            id: newId,
+                            type: CanvasNodeType.Video,
+                            title,
+                            position: { x: center.x - spec.width / 2, y: center.y - spec.height / 2 },
+                            width: spec.width,
+                            height: spec.height,
+                            metadata: {
+                                ...videoMetadata(stored),
+                                prompt: projectState.sellingPoints,
+                                size: aspectRatio,
+                                videos: [
+                                    {
+                                        id: slotId,
+                                        status: NODE_STATUS_SUCCESS,
+                                        content: stored.url,
+                                        storageKey: stored.storageKey,
+                                        naturalWidth: stored.width || spec.width,
+                                        naturalHeight: stored.height || spec.height,
+                                        bytes: stored.bytes,
+                                        mimeType: stored.mimeType || "video/mp4",
+                                    },
+                                ],
+                                primaryVideoId: slotId,
+                                ecommerceProject: projectState,
+                            },
+                        };
+                        const sourceConns: CanvasConnection[] = projectState.images
+                            .map((img) => img.sourceNodeId)
+                            .filter((sid): sid is string => Boolean(sid))
+                            .map((sid) => ({ id: nanoid(), fromNodeId: sid, toNodeId: newId }));
+                        setNodes((prev) => [...prev, newNode]);
+                        if (sourceConns.length) setConnections((prev) => [...prev, ...sourceConns]);
+                        setSelectedNodeIds(new Set([newId]));
+                        setDialogNodeId(newId);
+                    }}
                 />
             </section>
         </main>

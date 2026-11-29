@@ -1841,6 +1841,74 @@ def get_muse_followup(task_id: str, _=Depends(auth)):
     return out
 
 
+class EcommerceTtsRequest(BaseModel):
+    text: str
+    voice: str = "xiaoxiao"
+    rate: str = "+0%"
+
+
+class EcommerceComposeShot(BaseModel):
+    video_url: str
+    audio_url: str | None = None
+    audio_duration: float | None = None
+    duration: float | None = None
+    subtitle: str | None = None
+
+
+class EcommerceComposeRequest(BaseModel):
+    shots: list[EcommerceComposeShot]
+    aspect_ratio: str = "9:16"
+    transition: str = "cut"
+    bgm_url: str | None = None
+    bgm_volume: float = 0.12
+
+
+@app.post("/v1/ecommerce/tts")
+async def ecommerce_tts(req: EcommerceTtsRequest, _=Depends(auth)):
+    """[Muse Studio] 带货视频逐镜口播配音合成，返回音频 URL 与真实时长。"""
+    from ecommerce_composer import synthesize_tts
+    try:
+        res = await synthesize_tts(req.text, req.voice, CFG.media_dir, rate=req.rate)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"配音合成失败：{exc}") from exc
+    return {
+        "url": media_url(res["filename"]),
+        "filename": res["filename"],
+        "duration_sec": res["duration_sec"],
+        "voice": res["voice"],
+    }
+
+
+@app.post("/v1/ecommerce/compose")
+async def ecommerce_compose(req: EcommerceComposeRequest, _=Depends(auth)):
+    """[Muse Studio] 带货视频成片合成：配音拉齐(≤2x慢放+≤1s末帧定格) + 整句加粗字幕 + 转场 + BGM。"""
+    from ecommerce_composer import compose_ecommerce_video
+    if not req.shots:
+        raise HTTPException(400, "至少需要 1 个已生成的分镜视频")
+    try:
+        res = await asyncio.to_thread(
+            compose_ecommerce_video,
+            [s.model_dump() for s in req.shots],
+            CFG.media_dir,
+            aspect_ratio=req.aspect_ratio,
+            transition=req.transition,
+            bgm_url=req.bgm_url,
+            bgm_volume=req.bgm_volume,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"成片合成失败：{exc}") from exc
+    return {
+        "url": media_url(res["filename"]),
+        "filename": res["filename"],
+        "duration_sec": res["duration_sec"],
+        "bytes": res["size"],
+    }
+
+
 @app.get("/v1/videos/{task_id}/content")
 def get_video_content(task_id: str, _=Depends(auth)):
     """[Muse Studio] OpenAI 兼容：直接下载任务生成的视频文件。"""

@@ -115,6 +115,7 @@ export type CanvasNodeMetadata = {
     museAccountId?: string;
     museReplyText?: string;
     museChatHistory?: MuseChatMessage[];
+    ecommerceProject?: import("@/lib/ecommerce-guardrails").EcommerceProjectState;
     groupId?: string;
     interactive?: boolean; // Plugin node interaction/move state; see CanvasNodeDefinition.interactionToggle.
 };

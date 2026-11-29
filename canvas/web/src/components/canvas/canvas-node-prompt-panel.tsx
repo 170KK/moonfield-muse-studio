@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowUp, LoaderCircle, Maximize2, MessageSquare, RefreshCw, Square } from "lucide-react";
+import { ArrowUp, LoaderCircle, Maximize2, MessageSquare, RefreshCw, ShoppingBag, Square } from "lucide-react";
 import { Button, Input, Modal, Select, Tooltip } from "antd";
 import { useTranslation } from "react-i18next";
 
@@ -28,6 +28,7 @@ type CanvasNodePromptPanelProps = {
     onGenerate: (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => void;
     onRegenerateInPlace?: (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => void;
     onOpenMuseChat?: (nodeId: string) => void;
+    onEditEcommerceVideo?: (nodeId: string) => void;
     onStop: (nodeId: string) => void;
     mentionReferences?: CanvasResourceReference[];
     nodes: CanvasNodeData[];
@@ -40,7 +41,7 @@ type CanvasNodePromptPanelProps = {
     modeOverride?: CanvasNodeGenerationMode; // Plugin nodes set their generation type through useBuiltinPanel.mode.
 };
 
-export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, onConfigChange, onGenerate, onRegenerateInPlace, onOpenMuseChat, onStop, mentionReferences = [], connectedNodes = [], onDisconnectReference, onStartReferenceSelection, onPickReferenceFromAssets, onAttachAsset, onImageSettingsOpenChange, modeOverride }: CanvasNodePromptPanelProps) {
+export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, onConfigChange, onGenerate, onRegenerateInPlace, onOpenMuseChat, onEditEcommerceVideo, onStop, mentionReferences = [], connectedNodes = [], onDisconnectReference, onStartReferenceSelection, onPickReferenceFromAssets, onAttachAsset, onImageSettingsOpenChange, modeOverride }: CanvasNodePromptPanelProps) {
     const { t } = useTranslation();
     const globalConfig = useEffectiveConfig();
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
@@ -95,6 +96,19 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
                 </div>
                 {((mode === "video" && (hasVideoContent || Boolean(node.metadata?.museThreadUrl))) || (mode === "image" && (hasImageContent || Boolean(node.metadata?.museThreadUrl)))) ? (
                     <div className="mt-5 flex shrink-0 items-center gap-1.5">
+                        {mode === "video" && node.metadata?.ecommerceProject && onEditEcommerceVideo ? (
+                            <Tooltip title="打开带货分镜工作台，可单独改镜并重新合成成片">
+                                <Button
+                                    size="small"
+                                    type="default"
+                                    onClick={() => onEditEcommerceVideo(node.id)}
+                                    icon={<ShoppingBag className="size-3.5 text-amber-400" />}
+                                    className="!rounded-full !px-3 !text-xs font-medium"
+                                >
+                                    续改带货分镜
+                                </Button>
+                            </Tooltip>
+                        ) : null}
                         {(mode === "video" || mode === "image") && onOpenMuseChat ? (
                             <Tooltip title={node.metadata?.museThreadUrl ? "在当前 Muse 原线程里继续对话/选择选项，新成果自动回填到画布" : "打开 Muse 对话改稿面板"}>
                                 <Button
