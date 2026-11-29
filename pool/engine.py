@@ -820,7 +820,9 @@ class MuseEngine:
         except Exception as e:  # noqa: BLE001
             log.warning("保存轮换后的 cookie 失败 %s: %s", account_id, e)
 
-    def ensure_page(self, cookies: dict, expires: dict | None = None, account_id: str | None = None):
+    def ensure_page(self, cookies: dict, expires: dict | None = None, account_id: str | None = None,
+                    target_url: str | None = None):
+        nav_url = target_url if (target_url and target_url.startswith("https://muse.ai/thread/")) else "https://muse.ai/thread/new"
         resolver = getattr(self, "proxy_resolver", None)
         local = self._ensure_local()
         # A lease snapshots routing; a concurrent config edit must never change its exit.
@@ -830,7 +832,12 @@ class MuseEngine:
                 and getattr(self._ensure_local(), "proxy_config", None) == proxy
                 and (account_id is None or getattr(self, "current_acc_id", None) == account_id)):
             try:
-                if self.page.js("!!document.querySelector('textarea')") and self._wait_ws_ready(self.page, timeout=8.0):
+                cur_href = self.page.js("location.href || ''") or ""
+                if target_url and cur_href.split("?")[0].rstrip("/") != nav_url.split("?")[0].rstrip("/"):
+                    self.page.send("Page.navigate", {"url": nav_url})
+                    if self._wait_ws_ready(self.page, timeout=self.cfg.login_wait):
+                        return self.page
+                elif self.page.js("!!document.querySelector('textarea')") and self._wait_ws_ready(self.page, timeout=8.0):
                     return self.page
             except Exception:
                 pass
@@ -870,7 +877,7 @@ class MuseEngine:
         self.page = page  # Cleanup must also own pages that never become ready.
         self._ensure_local().proxy_config = proxy
         self._apply_cookies(page, cookies, expires)
-        page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
+        page.send("Page.navigate", {"url": nav_url})
         if self._wait_ws_ready(page, timeout=self.cfg.login_wait):
             self.current_acc_id = account_id
             return page
@@ -1271,7 +1278,8 @@ class MuseEngine:
 
     def _wait_attachment(self, baseline_src: str, timeout: int, expect: str,
                          on_progress=None, base_agent_cnt: int = 0,
-                         base_att_cnt: int = 0, stop_event=None, baseline_sources=None) -> dict | None:
+                         base_att_cnt: int = 0, stop_event=None, baseline_sources=None,
+                         allow_text_only: bool = False) -> dict | None:
         baseline_sources = set(baseline_sources or ()) | {baseline_src}
         deadline = time.time() + timeout
         t_start = time.time()
@@ -1415,8 +1423,11 @@ class MuseEngine:
                         txt_stable += 1
                     else:
                         last_txt, txt_stable = cur_txt, 0
-                    stable_limit = 90 if expect == "video" else 45
-                    if txt_stable >= stable_limit and elapsed > 20.0:
+                    stable_limit = 8 if allow_text_only else (90 if expect == "video" else 45)
+                    min_elapsed = 6.0 if allow_text_only else 20.0
+                    if txt_stable >= stable_limit and elapsed > min_elapsed:
+                        if allow_text_only:
+                            return {"_text_only": True, "reply_text": cur_txt}
                         clean = self._clean_model_text(cur_txt)
                         raise MuseGenerationError(
                             f"模型仅返回文本且长时间未出现媒体: {clean}")
@@ -2064,29 +2075,69 @@ class MuseEngine:
     def _attach_image(self, image_data: str):
         """Backward-compatible single-reference wrapper."""
         self._attach_images([image_data])
+    def _capture_thread_meta(self) -> dict:
+        try:
+            raw = self.page.js("""(function(){
+                var bs = document.querySelectorAll('[data-testid="hatch-message-bubble-agent"]');
+                var lastTxt = bs.length ? (bs[bs.length-1].innerText || '').trim() : '';
+                return JSON.stringify({
+                    thread_url: location.href || '',
+                    reply_text: lastTxt
+                });
+            })()""")
+            data = json.loads(raw) if raw else {}
+            url = str(data.get("thread_url") or "")
+            if "/thread/" not in url or url.rstrip("/").endswith("/thread/new"):
+                url = ""
+            return {
+                "thread_url": url,
+                "reply_text": str(data.get("reply_text") or "").strip(),
+            }
+        except Exception:
+            return {"thread_url": "", "reply_text": ""}
+
     # ---------------- 主流程 ----------------
     def generate(self, cookies: dict, prompt: str, expect: str = "image",
                  timeout: int = 240, expires: dict | None = None, account_id: str | None = None,
                  on_progress=None, reference_image: str | None = None,
                  reference_images: list[str] | None = None,
-                 stop_event=None) -> dict:
+                 stop_event=None, thread_url: str | None = None,
+                 allow_text_only: bool = False) -> dict:
         deadline = time.monotonic() + timeout
-        self.ensure_page(cookies, expires, account_id=account_id)
-        self.reset_thread(for_chat=False)
+        self.ensure_page(cookies, expires, account_id=account_id, target_url=thread_url)
+        if thread_url:
+            # 等待历史对话气泡与附件渲染完毕，避免把已有消息误判成新回复
+            t_wait = time.time() + 3.0
+            while time.time() < t_wait:
+                self._scroll_bottom()
+                if self._agent_count() > 0 or self.attachments():
+                    time.sleep(0.5)
+                    break
+                time.sleep(0.2)
+        else:
+            self.reset_thread(for_chat=False)
         self._scroll_bottom()
         refs = list(reference_images or ([] if not reference_image else [reference_image]))
         upload = self._attach_images(refs) if refs else None
         if not refs:
             self._clear_attachments()
         try:
-            return self._generate_attached(prompt, expect, deadline, on_progress,
-                                           stop_event, (upload or {}).get("hashes") or set())
+            res = self._generate_attached(prompt, expect, deadline, on_progress,
+                                          stop_event, (upload or {}).get("hashes") or set(),
+                                          allow_text_only=allow_text_only)
+            meta = self._capture_thread_meta()
+            if meta.get("thread_url") and not res.get("thread_url"):
+                res["thread_url"] = meta["thread_url"]
+            if meta.get("reply_text") and not res.get("reply_text"):
+                res["reply_text"] = meta["reply_text"]
+            return res
         finally:
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
 
     def _generate_attached(self, prompt: str, expect: str, deadline: float,
-                           on_progress, stop_event, upload_hashes: set) -> dict:
+                           on_progress, stop_event, upload_hashes: set,
+                           allow_text_only: bool = False) -> dict:
         atts_before = self.attachments()
         baseline_sources = {a.get(k) for a in atts_before for k in ("src", "vSrc", "iSrc") if a.get(k)}
         base = atts_before[-1] if atts_before else {}
@@ -2104,11 +2155,14 @@ class MuseEngine:
             att = self._wait_attachment(
                 baseline_src, max(0, deadline - time.monotonic()), expect, on_progress=on_progress,
                 base_agent_cnt=base_agent_cnt, base_att_cnt=len(atts_before),
-                stop_event=stop_event, baseline_sources=baseline_sources
+                stop_event=stop_event, baseline_sources=baseline_sources,
+                allow_text_only=allow_text_only
             )
             if not att:
                 self._debug_dump("no-attachment")
                 raise MuseGenerationError("等待生成超时，未出现新的生成结果")
+            if att.get("_text_only"):
+                return {"kind": "text", "reply_text": att.get("reply_text") or ""}
 
             data = mime = url = None
             selected_src = (att.get("vSrc") if expect == "video" else None) or att.get("src") or ""

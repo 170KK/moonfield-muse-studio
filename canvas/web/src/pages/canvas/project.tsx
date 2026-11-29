@@ -7,7 +7,7 @@ import { useTranslation } from "react-i18next";
 
 import { requestEdit, requestGeneration, requestImageQuestion } from "@/services/api/image";
 import { requestAudioGeneration, storeGeneratedAudio } from "@/services/api/audio";
-import { createVideoGenerationTask, isVideoTaskFailed, storeGeneratedVideo, waitForVideoGenerationTask } from "@/services/api/video";
+import { createVideoGenerationTask, isVideoTaskFailed, sendMuseFollowup, storeGeneratedVideo, waitForVideoGenerationTask } from "@/services/api/video";
 import { defaultConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { ensureImagePreview, uploadImage } from "@/services/image-storage";
 import { uploadMediaFile, type UploadedFile } from "@/services/file-storage";
@@ -43,6 +43,7 @@ import { CanvasToolbar } from "@/components/canvas/canvas-toolbar";
 import { AssetPickerModal, type InsertAssetPayload } from "@/components/canvas/asset-picker-modal";
 import { VideoBatchDownloadModal } from "@/components/canvas/video-batch-download-modal";
 import { MuseVideoPromptModal } from "@/components/canvas/muse-video-prompt-modal";
+import { CanvasMuseChatModal } from "@/components/canvas/canvas-muse-chat-modal";
 import { VideoDirectorDrawer } from "@/components/canvas/video-director-drawer";
 import { extractAiPromptForGeneration, type DirectorStructuredWorkflow } from "@/lib/video-director-prompt";
 import { CanvasSidePanel } from "@/components/canvas/canvas-side-panel";
@@ -256,6 +257,8 @@ function InfiniteCanvasPage() {
     const [showImageInfo, setShowImageInfo] = useState(false);
     const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
     const [assetPickerOpen, setAssetPickerOpen] = useState(false);
+    const [museChatNodeId, setMuseChatNodeId] = useState<string | null>(null);
+    const [museChatSending, setMuseChatSending] = useState(false);
     const [assetPickerTargetNodeId, setAssetPickerTargetNodeId] = useState<string | null>(null);
     const [directorOpen, setDirectorOpen] = useState(false);
     const [promptLibraryOpen, setPromptLibraryOpen] = useState(false);
@@ -338,10 +341,120 @@ function InfiniteCanvasPage() {
             if (task.provider !== "plugin") {
                 setNodes((prev) => prev.map((item) => (item.id === nodeId ? { ...item, metadata: { ...item.metadata, videoTaskId: task.id, videoTaskProvider: task.provider === "gemini" ? "gemini" : "openai", model: config.model } } : item)));
             }
-            const video = await storeGeneratedVideo(await waitForVideoGenerationTask(config, task, { signal }));
-            setNodes((prev) => prev.map((item) => (item.id === nodeId ? applyGeneratedVideo(item, video, { prompt, model: config.model, ...extra }) : item)));
+            const rawResult = await waitForVideoGenerationTask(config, task, { signal });
+            const video = await storeGeneratedVideo(rawResult);
+            setNodes((prev) =>
+                prev.map((item) => {
+                    if (item.id !== nodeId) return item;
+                    const now = new Date().toISOString();
+                    const prevHistory = item.metadata?.museChatHistory || [];
+                    const nextHistory =
+                        rawResult.museThreadUrl || rawResult.museReplyText
+                            ? [
+                                  ...prevHistory,
+                                  { id: nanoid(), role: "user" as const, text: prompt || "生成视频", createdAt: now },
+                                  {
+                                      id: nanoid(),
+                                      role: "muse" as const,
+                                      text: rawResult.museReplyText || "视频已生成，如有不满意的地方可以直接在这里告诉我哪里需要修改。",
+                                      mediaUrl: video.url,
+                                      mediaKind: "video" as const,
+                                      createdAt: now,
+                                  },
+                              ]
+                            : prevHistory;
+                    return applyGeneratedVideo(item, video, {
+                        prompt,
+                        model: config.model,
+                        ...extra,
+                        ...(rawResult.museThreadUrl ? { museThreadUrl: rawResult.museThreadUrl } : {}),
+                        ...(rawResult.museAccountId ? { museAccountId: rawResult.museAccountId } : {}),
+                        ...(rawResult.museReplyText ? { museReplyText: rawResult.museReplyText } : {}),
+                        ...(nextHistory.length ? { museChatHistory: nextHistory } : {}),
+                    });
+                }),
+            );
         },
         [],
+    );
+
+    const handleMuseFollowup = useCallback(
+        async (nodeId: string, text: string) => {
+            const targetNode = nodesRef.current.find((n) => n.id === nodeId);
+            const threadUrl = targetNode?.metadata?.museThreadUrl;
+            if (!targetNode || !threadUrl) {
+                throw new Error("当前节点未绑定 Muse 对话线程");
+            }
+            const userMsg = { id: nanoid(), role: "user" as const, text, createdAt: new Date().toISOString() };
+            setNodes((prev) =>
+                prev.map((item) =>
+                    item.id === nodeId
+                        ? { ...item, metadata: { ...item.metadata, museChatHistory: [...(item.metadata?.museChatHistory || []), userMsg] } }
+                        : item,
+                ),
+            );
+            setMuseChatSending(true);
+            try {
+                const generationConfig = buildGenerationConfig(effectiveConfig, targetNode, "video");
+                const result = await sendMuseFollowup(generationConfig, {
+                    threadUrl,
+                    accountId: targetNode.metadata?.museAccountId,
+                    prompt: text,
+                    expect: targetNode.type === CanvasNodeType.Image ? "image" : "video",
+                });
+                if (result.kind === "video" && (result.blob || result.url)) {
+                    const stored = await storeGeneratedVideo({ blob: result.blob, url: result.url, mimeType: result.mimeType });
+                    const museMsg = {
+                        id: nanoid(),
+                        role: "muse" as const,
+                        text: result.replyText || "已按你的要求重新生成视频，并自动更新到画布节点。",
+                        mediaUrl: stored.url,
+                        mediaKind: "video" as const,
+                        createdAt: new Date().toISOString(),
+                    };
+                    setNodes((prev) =>
+                        prev.map((item) => {
+                            if (item.id !== nodeId) return item;
+                            return applyGeneratedVideo(item, stored, {
+                                prompt: item.metadata?.prompt,
+                                model: generationConfig.model,
+                                museThreadUrl: result.threadUrl || threadUrl,
+                                museAccountId: result.accountId || item.metadata?.museAccountId,
+                                museReplyText: result.replyText || item.metadata?.museReplyText,
+                                museChatHistory: [...(item.metadata?.museChatHistory || []), museMsg],
+                            });
+                        }),
+                    );
+                    message.success("Muse 已生成新版本并自动更新到画布！");
+                } else {
+                    const museMsg = {
+                        id: nanoid(),
+                        role: "muse" as const,
+                        text: result.replyText || "Muse 已回复。",
+                        createdAt: new Date().toISOString(),
+                    };
+                    setNodes((prev) =>
+                        prev.map((item) =>
+                            item.id === nodeId
+                                ? {
+                                      ...item,
+                                      metadata: {
+                                          ...item.metadata,
+                                          museThreadUrl: result.threadUrl || threadUrl,
+                                          museAccountId: result.accountId || item.metadata?.museAccountId,
+                                          museReplyText: result.replyText || item.metadata?.museReplyText,
+                                          museChatHistory: [...(item.metadata?.museChatHistory || []), museMsg],
+                                      },
+                                  }
+                                : item,
+                        ),
+                    );
+                }
+            } finally {
+                setMuseChatSending(false);
+            }
+        },
+        [effectiveConfig, message],
     );
 
     const pollVideoNodeTask = useCallback(
@@ -363,7 +476,8 @@ function InfiniteCanvasPage() {
                 setRunningNodeId(node.id);
                 setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_LOADING, errorDetails: undefined } } : item)));
                 controller = startGenerationRequest(node.id, node.id, node.id);
-                const video = await storeGeneratedVideo(await waitForVideoGenerationTask(generationConfig, { id: taskId, provider: node.metadata?.videoTaskProvider === "gemini" ? "gemini" : "openai", model: generationConfig.model }, { signal: controller.signal }));
+                const rawResult = await waitForVideoGenerationTask(generationConfig, { id: taskId, provider: node.metadata?.videoTaskProvider === "gemini" ? "gemini" : "openai", model: generationConfig.model }, { signal: controller.signal });
+                const video = await storeGeneratedVideo(rawResult);
                 setNodes((prev) =>
                     prev.map((item) =>
                         item.id === node.id
@@ -376,6 +490,9 @@ function InfiniteCanvasPage() {
                                   generateAudio: generationConfig.videoGenerateAudio,
                                   watermark: generationConfig.videoWatermark,
                                   videoMode: generationConfig.videoMode,
+                                  ...(rawResult.museThreadUrl ? { museThreadUrl: rawResult.museThreadUrl } : {}),
+                                  ...(rawResult.museAccountId ? { museAccountId: rawResult.museAccountId } : {}),
+                                  ...(rawResult.museReplyText ? { museReplyText: rawResult.museReplyText } : {}),
                               })
                             : item,
                     ),
@@ -4004,6 +4121,7 @@ function InfiniteCanvasPage() {
                     onConfigChange={handleConfigNodeChange}
                     onGenerate={handleGenerateNode}
                     onRegenerateInPlace={handleRegenerateVideoInPlace}
+                    onOpenMuseChat={(nodeId) => setMuseChatNodeId(nodeId)}
                     onStop={confirmStopGeneration}
                     onDisconnectReference={disconnectNodeReference}
                     onStartReferenceSelection={startNodeReferenceSelection}
@@ -4709,6 +4827,13 @@ function InfiniteCanvasPage() {
                     onCreateVideoNode={(item) => void handleAssetInsert({ kind: "video-prompt", ...item })}
                     onCreateVideoChain={(item) => void handleAssetInsert({ kind: "video-chain", ...item })}
                     onInsertTextNode={(item) => void handleAssetInsert({ kind: "text", content: item.prompt, title: item.title })}
+                />
+                <CanvasMuseChatModal
+                    node={museChatNodeId ? nodes.find((n) => n.id === museChatNodeId) || null : null}
+                    open={Boolean(museChatNodeId)}
+                    sending={museChatSending}
+                    onClose={() => setMuseChatNodeId(null)}
+                    onSend={handleMuseFollowup}
                 />
             </section>
         </main>

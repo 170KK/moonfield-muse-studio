@@ -11,14 +11,42 @@ import { runModelPlugin } from "./model-plugin";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 
-type VideoResponse = { id: string; status?: string; error?: { message?: string }; url?: string; result_url?: string; video_url?: string; content?: { video_url?: string; url?: string } | null };
+type VideoResponse = {
+    id: string;
+    status?: string;
+    error?: { message?: string };
+    url?: string;
+    result_url?: string;
+    video_url?: string;
+    content?: { video_url?: string; url?: string } | null;
+    thread_url?: string;
+    account?: string;
+    reply_text?: string;
+    media_kind?: string;
+};
 type ApiVideoResponse = VideoResponse | { code?: number | string; data?: VideoResponse | null; msg?: string; message?: string; error?: { message?: string } };
 type ApiEnvelope<T> = T | { code?: number | string; data?: T | null; msg?: string; message?: string; error?: { message?: string } };
 type RequestOptions = { signal?: AbortSignal };
 type VideoMediaOptions = RequestOptions & { videos?: ReferenceVideo[]; audios?: ReferenceAudio[] };
 const apiText = (key: string, options?: Record<string, unknown>) => i18n.t(`apiErrors.${key}`, options);
 
-export type VideoGenerationResult = { blob?: Blob; url?: string; mimeType?: string };
+export type VideoGenerationResult = {
+    blob?: Blob;
+    url?: string;
+    mimeType?: string;
+    museThreadUrl?: string;
+    museAccountId?: string;
+    museReplyText?: string;
+};
+export type MuseFollowupResult = {
+    kind: "video" | "image" | "text";
+    replyText: string;
+    threadUrl: string;
+    accountId?: string;
+    blob?: Blob;
+    url?: string;
+    mimeType?: string;
+};
 export type VideoGenerationTask = { id: string; provider: "openai" | "gemini" | "plugin"; model: string };
 type GeminiInlineData = { bytesBase64Encoded: string; mimeType: string };
 type GeminiVideoOperation = {
@@ -200,12 +228,17 @@ async function createOpenAIVideoTask(config: AiConfig, model: string, prompt: st
 async function pollOpenAIVideoTask(config: AiConfig, task: VideoGenerationTask, options?: RequestOptions): Promise<VideoGenerationTaskState> {
     try {
         const video = unwrapVideoResponse((await axios.get<ApiVideoResponse>(aiApiUrl(config, `/videos/${task.id}`), { headers: aiHeaders(config), signal: options?.signal })).data);
+        const museMeta = {
+            museThreadUrl: video.thread_url || undefined,
+            museAccountId: video.account || undefined,
+            museReplyText: video.reply_text || undefined,
+        };
         const url = videoResultUrl(video);
-        if (url) return { status: "completed", result: await videoResultFromUrl(url, options) };
+        if (url) return { status: "completed", result: { ...(await videoResultFromUrl(url, options)), ...museMeta } };
         if (video.status === "completed") {
             const content = await axios.get<Blob>(aiApiUrl(config, `/videos/${task.id}/content`), { headers: aiHeaders(config), responseType: "blob", signal: options?.signal });
             await assertVideoBlob(content.data);
-            return { status: "completed", result: { blob: content.data } };
+            return { status: "completed", result: { blob: content.data, ...museMeta } };
         }
         if (video.status === "failed" || video.status === "cancelled") return { status: "failed", error: readApiErrorMessage(video.error?.message) || apiText("videoGenerationFailed") };
         return { status: "pending" };
@@ -348,6 +381,77 @@ function normalizeVideoResolution(value: string) {
     if (value === "auto" || value === "high" || value === "medium") return "720p";
     const resolution = value.replace(/p$/i, "") || "720";
     return `${resolution}p`;
+}
+
+export async function sendMuseFollowup(
+    config: AiConfig,
+    params: { threadUrl: string; accountId?: string; prompt: string; expect: "video" | "image" },
+    options?: RequestOptions,
+): Promise<MuseFollowupResult> {
+    const selectedModel = (config.model || config.videoModel || config.imageModel || "muse-video").trim();
+    const requestConfig = resolveModelRequestConfig(config, selectedModel);
+    const created = (
+        await axios.post<VideoResponse>(
+            aiApiUrl(requestConfig, "/muse/followup"),
+            {
+                thread_url: params.threadUrl,
+                account_id: params.accountId || undefined,
+                prompt: params.prompt,
+                expect: params.expect,
+            },
+            { headers: aiHeaders(requestConfig, "application/json"), signal: options?.signal },
+        )
+    ).data;
+    if (!created?.id) throw new Error("创建 Muse 对话任务失败");
+    while (!options?.signal?.aborted) {
+        try {
+            const state = (
+                await axios.get<VideoResponse>(aiApiUrl(requestConfig, `/muse/followup/${created.id}`), {
+                    headers: aiHeaders(requestConfig),
+                    signal: options?.signal,
+                })
+            ).data;
+            if (state.status === "failed" || state.status === "cancelled") {
+                throw videoTaskFailed(readApiErrorMessage(state.error?.message) || "Muse 对话改稿失败");
+            }
+            if (state.status === "completed") {
+                const mediaKind = state.media_kind === "image" ? "image" : state.media_kind === "video" ? "video" : "text";
+                const mediaUrl = videoResultUrl(state);
+                if (mediaKind === "video" && mediaUrl) {
+                    const res = await videoResultFromUrl(mediaUrl, options);
+                    return {
+                        kind: "video",
+                        replyText: state.reply_text || "",
+                        threadUrl: state.thread_url || params.threadUrl,
+                        accountId: state.account || params.accountId,
+                        blob: res.blob,
+                        url: res.url || mediaUrl,
+                        mimeType: res.mimeType || "video/mp4",
+                    };
+                }
+                if (mediaKind === "image" && mediaUrl) {
+                    return {
+                        kind: "image",
+                        replyText: state.reply_text || "",
+                        threadUrl: state.thread_url || params.threadUrl,
+                        accountId: state.account || params.accountId,
+                        url: mediaUrl,
+                    };
+                }
+                return {
+                    kind: "text",
+                    replyText: state.reply_text || "Muse 已回复，但未生成新的媒体文件。",
+                    threadUrl: state.thread_url || params.threadUrl,
+                    accountId: state.account || params.accountId,
+                };
+            }
+        } catch (error) {
+            if (options?.signal?.aborted || (error instanceof DOMException && error.name === "AbortError")) throw error;
+            if (isVideoTaskFailed(error)) throw error;
+        }
+        await delay(2500, options?.signal);
+    }
+    throw new DOMException("Aborted", "AbortError");
 }
 
 function unwrapVideoResponse(payload: ApiVideoResponse) {

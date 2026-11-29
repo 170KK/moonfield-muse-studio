@@ -1212,7 +1212,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
-                    on_acquired=None, on_account=None, on_queue=None, on_error=None) -> tuple[dict, str | None]:
+                    on_acquired=None, on_account=None, on_queue=None, on_error=None,
+                    thread_url: str | None = None, allow_text_only: bool = False) -> tuple[dict, str | None]:
     if not any(a.get("enabled", True) and a.get("cookies") for a in store.accounts):
         raise MuseGenerationError("没有可用的生成账号，请检查账号池")
     _sync_concurrency_limits()
@@ -1228,7 +1229,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                                       on_progress, reference_image, reference_images,
                                       on_acquired=on_acquired, on_account=on_account,
                                       on_queue=on_queue, on_error=on_error,
-                                      queued=queued, queue_timeout=queue_timeout)
+                                      queued=queued, queue_timeout=queue_timeout,
+                                      thread_url=thread_url, allow_text_only=allow_text_only)
     finally:
         GEN_LOCK.release()
 
@@ -1238,7 +1240,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
                     deadline=None, on_acquired=None, on_account=None,
-                    on_queue=None, on_error=None, queued=0.0, queue_timeout=None) -> tuple[dict, str | None]:
+                    on_queue=None, on_error=None, queued=0.0, queue_timeout=None,
+                    thread_url: str | None = None, allow_text_only: bool = False) -> tuple[dict, str | None]:
     if queue_timeout is None:
         _sync_concurrency_limits()
     queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
@@ -1264,7 +1267,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
     try:
         if on_acquired:
             on_acquired()
-        for attempt in range(2):
+        max_attempts = 1 if thread_url else 2
+        for attempt in range(max_attempts):
             # Preserve the original failure, including a refusal at the deadline boundary.
             if isinstance(last_exc, MuseModelRefusalError) or time.monotonic() >= deadline:
                 if last_exc is not None:
@@ -1301,7 +1305,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 res = engine.generate(cur_acc["cookies"], prompt, expect=kind,
                                       timeout=remaining, expires=cur_acc.get("cookies_exp"),
                                       account_id=cur_acc["id"], on_progress=on_progress,
-                                      reference_image=reference_image, **engine_kwargs)
+                                      reference_image=reference_image,
+                                      thread_url=thread_url, allow_text_only=allow_text_only,
+                                      **engine_kwargs)
                 store.mark(cur_acc["id"], True, "")
                 _sync_cookies(cur_acc["id"])
                 return res, cur_acc["id"]
@@ -1677,10 +1683,14 @@ async def create_video(request: Request, _=Depends(auth)):
             store.update_task(task["id"], status="completed", progress=100, account=acc_id,
                               **timing.finish(),
                               url=vurl,
+                              thread_url=res.get("thread_url") or "",
+                              reply_text=res.get("reply_text") or "",
                               video={"url": vurl},
                               result={"url": vurl,
                                       "filename": res["filename"],
-                                      "bytes": res["size"], "kind": res["kind"]})
+                                      "bytes": res["size"], "kind": res["kind"],
+                                      "thread_url": res.get("thread_url") or "",
+                                      "reply_text": res.get("reply_text") or ""})
         except Exception as exc:  # noqa: BLE001
             store.update_task(task["id"], status="failed",
                               **timing.finish(), error=str(exc))
@@ -1713,6 +1723,81 @@ def get_video(task_id: str, _=Depends(auth)):
         if "video" not in out:
             out["video"] = {"url": vurl}
     # [Muse Studio] OpenAI 风格错误对象，画布读取 error.message
+    if out.get("status") == "failed" and isinstance(out.get("error"), str):
+        out["error"] = {"message": out["error"]}
+    return out
+
+
+class MuseFollowupRequest(BaseModel):
+    thread_url: str
+    prompt: str
+    account_id: str | None = None
+    expect: str = "video"
+    timeout: int | None = None
+
+
+@app.post("/v1/muse/followup")
+async def create_muse_followup(req: MuseFollowupRequest, _=Depends(auth)):
+    """[Muse Studio] 在原 Muse 对话线程中继续发消息/改稿/重做，无需离开画布。"""
+    thread_url = (req.thread_url or "").strip()
+    prompt = (req.prompt or "").strip()
+    if not thread_url or "/thread/" not in thread_url:
+        raise HTTPException(400, "缺少有效的 Muse 线程地址（thread_url）")
+    if not prompt:
+        raise HTTPException(400, "对话内容不能为空")
+    expect = "image" if (req.expect or "").strip().lower() == "image" else "video"
+    timeout = req.timeout or (CFG.image_timeout if expect == "image" else CFG.video_timeout)
+    task = store.create_task(expect, prompt)
+    store.update_task(task["id"], api_prompt=prompt, thread_url=thread_url,
+                      account=req.account_id or "", queue_elapsed=0.0, progress=10)
+
+    def worker():
+        timing = TaskTiming(store, task["id"])
+        def _on_acquired():
+            timing.acquired()
+            store.update_task(task["id"], progress=15)
+        try:
+            def prog_cb(p):
+                store.update_task(task["id"], progress=p)
+            res, acc_id = _run_generation(
+                prompt, expect, timeout, account_id=req.account_id or None,
+                on_progress=prog_cb, on_acquired=_on_acquired,
+                on_account=timing.account, on_queue=timing.queued, on_error=timing.error,
+                thread_url=thread_url, allow_text_only=True,
+            )
+            if res.get("kind") == "text" or not res.get("filename"):
+                store.update_task(
+                    task["id"], status="completed", progress=100, account=acc_id,
+                    **timing.finish(),
+                    media_kind="text",
+                    thread_url=res.get("thread_url") or thread_url,
+                    reply_text=res.get("reply_text") or "",
+                )
+            else:
+                murl = media_url(res["filename"])
+                store.update_task(
+                    task["id"], status="completed", progress=100, account=acc_id,
+                    **timing.finish(),
+                    media_kind=res.get("kind") or expect,
+                    url=murl,
+                    thread_url=res.get("thread_url") or thread_url,
+                    reply_text=res.get("reply_text") or "",
+                    result={"url": murl, "filename": res["filename"],
+                            "bytes": res["size"], "kind": res.get("kind") or expect},
+                )
+        except Exception as exc:  # noqa: BLE001
+            store.update_task(task["id"], status="failed", **timing.finish(), error=str(exc))
+
+    threading.Thread(target=worker, daemon=True).start()
+    return {"id": task["id"], "task_id": task["id"], "status": "queued", "progress": 10}
+
+
+@app.get("/v1/muse/followup/{task_id}")
+def get_muse_followup(task_id: str, _=Depends(auth)):
+    t = store.get_task(task_id)
+    if not t:
+        raise HTTPException(404, "task 不存在")
+    out = dict(t)
     if out.get("status") == "failed" and isinstance(out.get("error"), str):
         out["error"] = {"message": out["error"]}
     return out

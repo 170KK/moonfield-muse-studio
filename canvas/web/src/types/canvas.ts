@@ -56,6 +56,15 @@ export type CanvasNodeVideo = {
     mimeType: string;
 };
 
+export type MuseChatMessage = {
+    id: string;
+    role: "user" | "muse";
+    text: string;
+    mediaUrl?: string;
+    mediaKind?: "video" | "image";
+    createdAt: string;
+};
+
 export type CanvasNodeMetadata = {
     content?: string;
     composerContent?: string;
@@ -101,6 +110,10 @@ export type CanvasNodeMetadata = {
     durationMs?: number;
     videoTaskId?: string;
     videoTaskProvider?: "openai" | "gemini";
+    museThreadUrl?: string;
+    museAccountId?: string;
+    museReplyText?: string;
+    museChatHistory?: MuseChatMessage[];
     groupId?: string;
     interactive?: boolean; // Plugin node interaction/move state; see CanvasNodeDefinition.interactionToggle.
 };

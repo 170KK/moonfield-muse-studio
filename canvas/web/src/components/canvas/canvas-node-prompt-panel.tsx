@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowUp, LoaderCircle, Maximize2, RefreshCw, Square } from "lucide-react";
+import { ArrowUp, LoaderCircle, Maximize2, MessageSquare, RefreshCw, Square } from "lucide-react";
 import { Button, Input, Modal, Select, Tooltip } from "antd";
 import { useTranslation } from "react-i18next";
 
@@ -27,6 +27,7 @@ type CanvasNodePromptPanelProps = {
     onConfigChange: (nodeId: string, patch: Partial<CanvasNodeData["metadata"]>) => void;
     onGenerate: (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => void;
     onRegenerateInPlace?: (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => void;
+    onOpenMuseChat?: (nodeId: string) => void;
     onStop: (nodeId: string) => void;
     mentionReferences?: CanvasResourceReference[];
     nodes: CanvasNodeData[];
@@ -39,7 +40,7 @@ type CanvasNodePromptPanelProps = {
     modeOverride?: CanvasNodeGenerationMode; // Plugin nodes set their generation type through useBuiltinPanel.mode.
 };
 
-export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, onConfigChange, onGenerate, onRegenerateInPlace, onStop, mentionReferences = [], connectedNodes = [], onDisconnectReference, onStartReferenceSelection, onPickReferenceFromAssets, onAttachAsset, onImageSettingsOpenChange, modeOverride }: CanvasNodePromptPanelProps) {
+export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, onConfigChange, onGenerate, onRegenerateInPlace, onOpenMuseChat, onStop, mentionReferences = [], connectedNodes = [], onDisconnectReference, onStartReferenceSelection, onPickReferenceFromAssets, onAttachAsset, onImageSettingsOpenChange, modeOverride }: CanvasNodePromptPanelProps) {
     const { t } = useTranslation();
     const globalConfig = useEffectiveConfig();
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
@@ -92,22 +93,39 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
                 <div className="min-w-0 flex-1">
                     <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onStartSelection={onStartReferenceSelection} onPickFromAssets={onPickReferenceFromAssets} />
                 </div>
-                {((mode === "video" && hasVideoContent) || (mode === "image" && hasImageContent)) && onRegenerateInPlace ? (
-                    <Tooltip title={mode === "video" ? "在当前视频卡上重新生成一版并叠加保留原视频（可设为主视频或创建副本）" : "不带原图参考，仅按当前提示词与上游参考图重新生成一版并叠加保留原图"}>
-                        <Button
-                            size="small"
-                            type="default"
-                            disabled={isRunning || !canSubmit}
-                            onClick={() => {
-                                const text = prompt.trim();
-                                if (canSubmit && !isRunning) onRegenerateInPlace(node.id, mode, text);
-                            }}
-                            icon={<RefreshCw className={`size-3.5 ${isRunning ? "animate-spin" : ""}`} />}
-                            className="mt-5 shrink-0 !rounded-full !px-3 !text-xs font-medium"
-                        >
-                            {isRunning ? "生成中..." : "重新生成"}
-                        </Button>
-                    </Tooltip>
+                {((mode === "video" && hasVideoContent) || (mode === "image" && hasImageContent)) ? (
+                    <div className="mt-5 flex shrink-0 items-center gap-1.5">
+                        {mode === "video" && onOpenMuseChat ? (
+                            <Tooltip title={node.metadata?.museThreadUrl ? "在当前 Muse 原线程里继续对话改稿，新视频自动回填到画布" : "打开 Muse 对话改稿面板"}>
+                                <Button
+                                    size="small"
+                                    type="default"
+                                    onClick={() => onOpenMuseChat(node.id)}
+                                    icon={<MessageSquare className="size-3.5 text-sky-400" />}
+                                    className="!rounded-full !px-3 !text-xs font-medium"
+                                >
+                                    和 Muse 对话
+                                </Button>
+                            </Tooltip>
+                        ) : null}
+                        {onRegenerateInPlace ? (
+                            <Tooltip title={mode === "video" ? "在当前视频卡上重新生成一版并叠加保留原视频（可设为主视频或创建副本）" : "不带原图参考，仅按当前提示词与上游参考图重新生成一版并叠加保留原图"}>
+                                <Button
+                                    size="small"
+                                    type="default"
+                                    disabled={isRunning || !canSubmit}
+                                    onClick={() => {
+                                        const text = prompt.trim();
+                                        if (canSubmit && !isRunning) onRegenerateInPlace(node.id, mode, text);
+                                    }}
+                                    icon={<RefreshCw className={`size-3.5 ${isRunning ? "animate-spin" : ""}`} />}
+                                    className="!rounded-full !px-3 !text-xs font-medium"
+                                >
+                                    {isRunning ? "生成中..." : "重新生成"}
+                                </Button>
+                            </Tooltip>
+                        ) : null}
+                    </div>
                 ) : null}
             </div>
             <CanvasPromptChipInput
