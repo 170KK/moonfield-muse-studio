@@ -1,7 +1,8 @@
 import axios from "axios";
 import { nanoid } from "nanoid";
 
-import { requestImageQuestion, type AiTextMessage } from "@/services/api/image";
+import { requestEdit, requestImageQuestion, type AiTextMessage } from "@/services/api/image";
+import { uploadImage } from "@/services/image-storage";
 import { buildApiUrl, resolveModelRequestConfig, withLocalProxy, type AiConfig } from "@/stores/use-config-store";
 import {
     PRODUCT_IMAGE_TAG_LABELS,
@@ -37,6 +38,7 @@ export async function analyzeEcommerceProduct(
 {
   "category": "明确写出这是什么品类、具体形态与核心结构特征",
   "targetUserAndScenario": "明确写出是谁、在什么真实生活场景下、以什么具体动作使用它",
+  "visualBible": "一句话锁死全片统一视觉锚点：固定台面/环境材质 + 固定光线方向与色温（如统一柔和自然暖光，严禁冷蓝偏色）+ 固定出镜人物/手部特征 + 固定产品3~4个不可变形的硬结构特征",
   "visualEvidenceMap": [
     { "sellingPoint": "卖点1（严格来自用户原话或图片肉眼可见事实）", "visualAction": "能把这个卖点拍到让人亲眼看见的具体镜头动作（不许写展示/呈现/氛围感等空词）" }
   ]
@@ -75,6 +77,7 @@ export async function analyzeEcommerceProduct(
     return {
         category: String(parsed.category || params.productName || "").trim(),
         targetUserAndScenario: String(parsed.targetUserAndScenario || "").trim(),
+        visualBible: String(parsed.visualBible || "").trim(),
         visualEvidenceMap: rawMap
             .map((item) => {
                 const row = item as Record<string, unknown>;
@@ -217,6 +220,40 @@ ${imageListDesc || "（暂无图片）"}
             status: "idle",
         };
     });
+}
+
+export async function generateShotKeyframeImage(
+    config: AiConfig,
+    params: {
+        visualPrompt: string;
+        visualBible?: string;
+        refImage: EcommerceProductImage;
+        aspectRatio: "9:16" | "16:9" | "1:1";
+    },
+): Promise<{ url: string; storageKey?: string }> {
+    const imgConfig: AiConfig = {
+        ...config,
+        model: config.imageModel || config.model || "muse-image",
+        size: params.aspectRatio,
+        count: "1",
+    };
+    const prompt = [
+        "【带货视频分镜首帧定妆图】请严格保持参考图中商品的外形轮廓、部件比例、材质纹理与配色 100% 一致，不要变形、不要加文字或水印。",
+        params.visualBible ? `全片统一视觉锚点：${params.visualBible}` : "",
+        `本镜首帧画面：${params.visualPrompt}`,
+    ]
+        .filter(Boolean)
+        .join("\n");
+
+    const results = await requestEdit(imgConfig, prompt, [
+        { id: params.refImage.id, name: `${params.refImage.name}.png`, type: "image/png", dataUrl: params.refImage.dataUrl },
+    ]);
+    const first = results[0];
+    if (!first?.dataUrl) {
+        throw new Error("未返回首帧定妆图");
+    }
+    const stored = await uploadImage(first.dataUrl);
+    return { url: stored.url, storageKey: stored.storageKey };
 }
 
 export async function synthesizeShotVoiceover(

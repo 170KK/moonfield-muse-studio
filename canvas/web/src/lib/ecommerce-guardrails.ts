@@ -12,6 +12,7 @@ export const SHOT_ROLE_META: Record<EcommerceShotRole, { label: string; color: s
 export type EcommerceProductAnalysis = {
     category: string;
     targetUserAndScenario: string;
+    visualBible: string; // 全片视觉锚点（台面材质/统一光线色温/人物手部特征/产品硬结构）
     visualEvidenceMap: Array<{ sellingPoint: string; visualAction: string }>;
 };
 
@@ -36,6 +37,9 @@ export type EcommerceShot = {
     status: "idle" | "generating" | "done" | "error";
     error?: string;
     canvasNodeId?: string;
+    keyframeUrl?: string;
+    keyframeStorageKey?: string;
+    keyframeStatus?: "idle" | "generating" | "done" | "error";
     videoUrl?: string;
     videoStorageKey?: string;
     audioUrl?: string;
@@ -46,6 +50,9 @@ export type EcommerceProjectState = {
     productName: string;
     sellingPoints: string;
     productAnalysis?: EcommerceProductAnalysis;
+    useSharedThread?: boolean;
+    sharedThreadUrl?: string;
+    sharedAccountId?: string;
     targetDuration: number;
     aspectRatio: "9:16" | "16:9" | "1:1";
     voice: string;

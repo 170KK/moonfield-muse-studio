@@ -5286,6 +5286,28 @@ function InfiniteCanvasPage() {
                             const vidId = existingNode ? existingNode.id : `video-ecom-shot-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
                             if (!existingNode) {
                                 const roleLabel = shot.role ? SHOT_ROLE_META[shot.role]?.label : "";
+                                const bibleText = projectState.productAnalysis?.visualBible?.trim();
+                                const nodePrompt = bibleText && !shot.visualPrompt.includes(bibleText)
+                                    ? `【全片视觉锚点】${bibleText}\n${shot.visualPrompt}`
+                                    : shot.visualPrompt;
+                                let kfNodeId = "";
+                                if (shot.keyframeUrl) {
+                                    kfNodeId = `image-ecom-kf-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+                                    newNodes.push({
+                                        id: kfNodeId,
+                                        type: CanvasNodeType.Image,
+                                        title: `第${idx + 1}镜首帧定妆图`,
+                                        position: { x: baseX + idx * (videoSpec.width + 110), y: baseY - imgSpec.height - 50 },
+                                        width: imgSpec.width,
+                                        height: imgSpec.height,
+                                        metadata: {
+                                            status: NODE_STATUS_SUCCESS,
+                                            content: shot.keyframeUrl,
+                                            storageKey: shot.keyframeStorageKey,
+                                            size: projectState.aspectRatio,
+                                        },
+                                    });
+                                }
                                 newNodes.push({
                                     id: vidId,
                                     type: CanvasNodeType.Video,
@@ -5294,21 +5316,24 @@ function InfiniteCanvasPage() {
                                     width: videoSpec.width,
                                     height: videoSpec.height,
                                     metadata: {
-                                        prompt: shot.visualPrompt,
+                                        prompt: nodePrompt,
                                         status: shot.videoUrl ? NODE_STATUS_SUCCESS : NODE_STATUS_IDLE,
                                         ...(shot.videoUrl ? { content: shot.videoUrl, storageKey: shot.videoStorageKey } : {}),
                                         model: effectiveConfig.videoModel || "muse-video",
                                         size: projectState.aspectRatio,
-                                        seconds: String(Math.min(10, Math.max(3, shot.duration || 6))),
+                                        seconds: String(Math.min(10, Math.max(3, shot.duration || 5))),
                                         vquality: effectiveConfig.vquality || "720p",
                                         fps: effectiveConfig.videoFps || "30",
                                         generateAudio: "off",
                                         watermark: effectiveConfig.videoWatermark || "off",
-                                        videoMode: "strict",
+                                        videoMode: "frames_strict",
                                         continuityMode: idx > 0 && shot.sameSceneAsPrev ? "both" : "ref-only",
                                         remark: `第${idx + 1}镜（${shot.duration}s）｜口播：${shot.voiceover.slice(0, 28)}`,
                                     },
                                 });
+                                if (kfNodeId) {
+                                    newConns.push({ id: nanoid(), fromNodeId: kfNodeId, toNodeId: vidId });
+                                }
                                 const refNodeId = imageNodeIdByRefId.get(shot.refImageId);
                                 if (refNodeId) {
                                     newConns.push({ id: nanoid(), fromNodeId: refNodeId, toNodeId: vidId });

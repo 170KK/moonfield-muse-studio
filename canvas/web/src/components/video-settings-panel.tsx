@@ -16,7 +16,6 @@ const resolutionOptions = [
 const videoModeOptions = [
     { value: "frames", labelKey: "frames" },
     { value: "reference", labelKey: "reference" },
-    { value: "strict", labelKey: "strict" },
 ];
 const fpsOptions = ["30", "48", "60"];
 
@@ -114,11 +113,35 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
                 </SettingGroup>
                 <SettingGroup title={t("settingsPanels.video.mode")} color={theme.node.muted}>
                     <div className="grid grid-cols-2 gap-2.5">
-                        {videoModeOptions.map((item) => (
-                            <OptionPill key={item.value} selected={videoMode === item.value} theme={theme} onClick={() => onConfigChange("videoMode", item.value)}>
-                                {t(`settingsPanels.video.modes.${item.labelKey}`)}
-                            </OptionPill>
-                        ))}
+                        {videoModeOptions.map((item) => {
+                            const baseMode = videoMode === "reference" || videoMode === "reference_strict" || videoMode === "strict" ? "reference" : "frames";
+                            const strictOn = videoMode === "strict" || videoMode === "frames_strict" || videoMode === "reference_strict";
+                            return (
+                                <OptionPill
+                                    key={item.value}
+                                    selected={baseMode === item.value}
+                                    theme={theme}
+                                    onClick={() => onConfigChange("videoMode", strictOn ? `${item.value}_strict` : item.value)}
+                                >
+                                    {t(`settingsPanels.video.modes.${item.labelKey}`)}
+                                </OptionPill>
+                            );
+                        })}
+                    </div>
+                    <div className="mt-2">
+                        {(() => {
+                            const baseMode = videoMode === "reference" || videoMode === "reference_strict" || videoMode === "strict" ? "reference" : "frames";
+                            const strictOn = videoMode === "strict" || videoMode === "frames_strict" || videoMode === "reference_strict";
+                            return (
+                                <OptionPill
+                                    selected={strictOn}
+                                    theme={theme}
+                                    onClick={() => onConfigChange("videoMode", strictOn ? baseMode : `${baseMode}_strict`)}
+                                >
+                                    {isEn ? "🔒 Strict consistency lock (character/product/scene)" : "🔒 严格一致锁（可与首尾帧叠加，锁人物/产品/色温）"}
+                                </OptionPill>
+                            );
+                        })()}
                     </div>
                 </SettingGroup>
             </div>
@@ -145,8 +168,8 @@ export function videoModeLabel(value: string) {
 }
 
 export function normalizeVideoModeValue(value: string | undefined) {
-    if (value === "strict") return "strict";
-    return value === "reference" ? "reference" : "frames";
+    if (value === "frames_strict" || value === "reference_strict" || value === "strict" || value === "reference") return value;
+    return "frames";
 }
 
 export function normalizeVideoSizeValue(value: string, resolution = "720") {

@@ -570,6 +570,8 @@ class ImageRequest(BaseModel):
     timeout: int | None = Field(default=None, ge=1, le=600)
     extra: str | None = None
     mode: str | None = None
+    thread_url: str | None = None
+    account_id: str | None = None
     image: Any = None
     images: list | None = None
     videos: list | None = None
@@ -590,6 +592,8 @@ class VideoRequest(BaseModel):
     timeout: int | None = None
     extra: str | None = None
     mode: str | None = None
+    thread_url: str | None = None
+    account_id: str | None = None
     image: Any = None
     images: list | None = None
     videos: list | None = None
@@ -1042,19 +1046,26 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     sz = (r.size or "").strip().lower()
     dur = r.duration or 6
     mode = (r.mode or "").strip().lower()
-    is_strict = mode in ("strict", "strict_consistency", "consistency")
+    is_strict = mode in ("strict", "strict_consistency", "consistency", "frames_strict", "reference_strict")
+    is_frames = mode in ("frames", "first_last", "frames_strict")
     refs = _video_references(r)
     has_ref = bool(refs)
     kinds = kinds or ["image"] * len(refs)
     if is_strict and has_ref:
+        frame_anchor = (
+            "【首尾帧+严格一致叠加】必须严格以第1张图（[图1]）作为本镜的起始第一帧画面（承接构图、场景、光线与姿态）；"
+            + ("若提供了第2张图（[图2]），必须将其作为核心商品/人物的唯一外观硬标准（绝不因接力导致产品变形或色温漂移）；" if len(refs) >= 2 else "")
+            if is_frames
+            else ""
+        )
         reference_instruction = (
-            f"【严格参考图一致性模式】必须以本次上传的 {len(refs)} 份参考素材（{_reference_legend(kinds)}）为唯一外观与实体基准，"
+            f"{frame_anchor}【严格参考图一致性模式】必须以本次上传的 {len(refs)} 份参考素材（{_reference_legend(kinds)}）为唯一外观与实体基准，"
             "在开始生成视频前，必须先对参考图中的核心产品/物品/道具进行逐项视觉拆解与应用场景分析，再严格按拆解结论直接生成视频（分析完成后立即生成视频，不要只回复文字）："
             "1）先拆解物品/道具结构与用法（最高优先级）：逐一核对物品的整体轮廓与长宽比例、上下左右各部件空间位置关系（如握把、刃口/主体、镂空/接口、边角弧度、正反面朝向）、"
             "材质纹理与配色点缀（如金属/碳纤/透明质感、螺丝/图案/文字/配件）、以及正确的握持手势与真实使用场景；明确避免将其误判或变形为其他常见工具/器物，全程不得替换款式、改变比例或凭空增减结构；"
             "2）人物一致性：严格锁定参考图中人物的面部特征、五官、发型发色、肤色、体型与服装穿搭、配饰细节，全程不得换脸、变形或擅自更换服饰；"
-            "3）场景与画风一致性：严格延续参考图中的环境空间、光影色调与视觉质感，禁止当作宽松灵感自由发挥或使用历史素材；"
-            "4）生成后自检：抽查关键帧核对物品外形、部件相对位置与人物服装是否与参考图一致，并在回复中简要说明核对结果"
+            "3）场景与画风一致性：严格延续参考图中的环境空间、台面材质、光影色温与视觉质感，禁止冷暖色温漂移、当作宽松灵感自由发挥或使用历史素材；"
+            "4）生成后自检：抽查关键帧核对物品外形、部件相对位置、光影色温与人物服装是否与参考图一致，并在回复中简要说明核对结果"
         )
     elif any(k != "image" for k in kinds):
         # 不再默认「第一张图作起始画面」：实测会把模型拉回图片场景、忽略参考视频
@@ -1654,6 +1665,8 @@ async def _video_request_from_form(request: Request) -> VideoRequest:
         timeout=_int(form.get("timeout")),
         extra=str(form.get("extra") or "") or None,
         mode=str(form.get("mode") or "") or None,
+        thread_url=str(form.get("thread_url") or "") or None,
+        account_id=str(form.get("account_id") or "") or None,
         images=await _files("images", "image[]", "image", "first_frame") or None,
         videos=await _files("videos", "video[]", "video") or None,
         audios=await _files("audios", "audio[]", "audio") or None,
@@ -1692,9 +1705,11 @@ async def create_video(request: Request, _=Depends(auth)):
         try:
             def prog_cb(p):
                 store.update_task(task["id"], progress=p)
-            res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
+            res, acc_id = _run_generation(prompt, "video", timeout, account_id=req.account_id or None,
+                                          on_progress=prog_cb,
                                           reference_images=ref_images, on_acquired=_on_acquired, on_account=timing.account,
-                on_queue=timing.queued, on_error=timing.error)
+                                          on_queue=timing.queued, on_error=timing.error,
+                                          thread_url=req.thread_url or None)
             vurl = media_url(res["filename"])
             store.update_task(task["id"], status="completed", progress=100, account=acc_id,
                               **timing.finish(),

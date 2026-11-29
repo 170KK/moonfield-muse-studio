@@ -29,7 +29,7 @@ type VideoResponse = {
 type ApiVideoResponse = VideoResponse | { code?: number | string; data?: VideoResponse | null; msg?: string; message?: string; error?: { message?: string } };
 type ApiEnvelope<T> = T | { code?: number | string; data?: T | null; msg?: string; message?: string; error?: { message?: string } };
 type RequestOptions = { signal?: AbortSignal };
-type VideoMediaOptions = RequestOptions & { videos?: ReferenceVideo[]; audios?: ReferenceAudio[] };
+type VideoMediaOptions = RequestOptions & { videos?: ReferenceVideo[]; audios?: ReferenceAudio[]; threadUrl?: string; accountId?: string };
 const apiText = (key: string, options?: Record<string, unknown>) => i18n.t(`apiErrors.${key}`, options);
 
 export class MuseNeedInputClientError extends Error {
@@ -233,7 +233,9 @@ async function createOpenAIVideoTask(config: AiConfig, model: string, prompt: st
     body.append("generate_audio", String(boolConfig(config.videoGenerateAudio, true)));
     body.append("watermark", String(boolConfig(config.videoWatermark, false)));
     body.append("mode", mode);
-    if (mode === "frames") {
+    if (options?.threadUrl) body.append("thread_url", options.threadUrl);
+    if (options?.accountId) body.append("account_id", options.accountId);
+    if (mode === "frames" || mode === "frames_strict") {
         if (images[0]) {
             body.append("first_frame", images[0], "first.png");
             body.append("images", images[0], "first.png");
@@ -406,7 +408,8 @@ function normalizeVideoSeconds(value: string) {
 }
 
 function resolveVideoMode(mode: string | undefined, imageCount: number) {
-    if (mode === "strict") return "strict";
+    if (mode === "frames_strict") return imageCount > 2 ? "reference_strict" : "frames_strict";
+    if (mode === "reference_strict" || mode === "strict") return mode;
     if (mode === "reference" || imageCount > 2) return "reference";
     return "frames";
 }

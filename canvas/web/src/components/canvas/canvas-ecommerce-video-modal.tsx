@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, CheckCircle2, Film, FolderOpen, GitBranch, GripHorizontal, LoaderCircle, Music, Play, Plus, RefreshCw, ShoppingBag, Sparkles, Trash2, Upload, Volume2, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Film, FolderOpen, GitBranch, GripHorizontal, Image as ImageIcon, Link2, LoaderCircle, Music, Play, Plus, RefreshCw, ShoppingBag, Sparkles, Trash2, Upload, Volume2, X } from "lucide-react";
 import { App, Button, Checkbox, Input, InputNumber, Segmented, Select, Slider, Tag, Tooltip } from "antd";
 import { nanoid } from "nanoid";
 
@@ -17,7 +17,7 @@ import {
     type ProductImageTag,
 } from "@/lib/ecommerce-guardrails";
 import { AssetPickerModal } from "@/components/canvas/asset-picker-modal";
-import { analyzeEcommerceProduct, composeEcommerceFinalVideo, generateEcommerceStoryboard, synthesizeShotVoiceover } from "@/services/api/ecommerce";
+import { analyzeEcommerceProduct, composeEcommerceFinalVideo, generateEcommerceStoryboard, generateShotKeyframeImage, synthesizeShotVoiceover } from "@/services/api/ecommerce";
 import { createVideoGenerationTask, storeGeneratedVideo, waitForVideoGenerationTask } from "@/services/api/video";
 import { resolveImageUrl } from "@/services/image-storage";
 import { useAssetStore } from "@/stores/use-asset-store";
@@ -49,6 +49,7 @@ type Props = {
 const DEFAULT_STATE: EcommerceProjectState = {
     productName: "",
     sellingPoints: "",
+    useSharedThread: true,
     targetDuration: 30,
     aspectRatio: "9:16",
     voice: "xiaoxiao",
@@ -85,6 +86,7 @@ export function CanvasEcommerceVideoModal({
     const [assetPickerOpen, setAssetPickerOpen] = useState(false);
     const [analyzing, setAnalyzing] = useState(false);
     const [planning, setPlanning] = useState(false);
+    const [batchKeyframing, setBatchKeyframing] = useState(false);
     const [batchGenerating, setBatchGenerating] = useState(false);
     const [synthesizingAudio, setSynthesizingAudio] = useState(false);
     const [composing, setComposing] = useState(false);
@@ -394,7 +396,49 @@ export function CanvasEcommerceVideoModal({
         onClose();
     };
 
-    const generateSingleShot = async (shotIndex: number, latestShotsRef?: EcommerceShot[]): Promise<EcommerceShot | null> => {
+    // 方案 D：单镜 / 批量先出首帧定妆图（几秒出图，肉眼确认一致后再转视频）
+    const generateSingleKeyframe = async (shotIndex: number) => {
+        const shot = state.shots[shotIndex];
+        if (!shot) return;
+        const refImg = state.images.find((i) => i.id === shot.refImageId) || state.images[0];
+        if (!refImg) {
+            message.warning(`第 ${shotIndex + 1} 镜缺少参考图`);
+            return;
+        }
+        updateShot(shot.id, { keyframeStatus: "generating" });
+        try {
+            const res = await generateShotKeyframeImage(config, {
+                visualPrompt: shot.visualPrompt,
+                visualBible: state.productAnalysis?.visualBible,
+                refImage: refImg,
+                aspectRatio: state.aspectRatio,
+            });
+            updateShot(shot.id, { keyframeStatus: "done", keyframeUrl: res.url, keyframeStorageKey: res.storageKey });
+        } catch (err) {
+            updateShot(shot.id, { keyframeStatus: "error" });
+            message.error(`第 ${shotIndex + 1} 镜首帧定妆图生成失败：${err instanceof Error ? err.message : "未知错误"}`);
+        }
+    };
+
+    const handleGenerateAllKeyframes = async () => {
+        if (!state.shots.length || batchKeyframing) return;
+        setBatchKeyframing(true);
+        try {
+            for (let i = 0; i < state.shots.length; i += 1) {
+                if (state.shots[i].keyframeUrl) continue;
+                await generateSingleKeyframe(i);
+            }
+            message.success("全部首帧定妆图已生成，请肉眼核对产品与色调一致后再生成视频");
+        } finally {
+            setBatchKeyframing(false);
+        }
+    };
+
+    const generateSingleShot = async (
+        shotIndex: number,
+        latestShotsRef?: EcommerceShot[],
+        sharedThreadRef?: { threadUrl?: string; accountId?: string },
+    ): Promise<EcommerceShot | null> => {
         const list = latestShotsRef || state.shots;
         const shot = list[shotIndex];
         if (!shot) return null;
@@ -419,7 +463,10 @@ export function CanvasEcommerceVideoModal({
         updateShot(shot.id, { status: "generating", error: undefined });
         try {
             const refs: Array<{ id: string; name: string; type: string; dataUrl: string }> = [];
-            if (shot.sameSceneAsPrev && shotIndex > 0) {
+            // 方案 D + C：优先用已确认的首帧定妆图作[图1]首帧；否则同场景用上一镜尾帧作[图1]；[图2]永远锚定原始商品主图
+            if (shot.keyframeUrl) {
+                refs.push({ id: `kf-${shot.id}`, name: "keyframe.png", type: "image/png", dataUrl: shot.keyframeUrl });
+            } else if (shot.sameSceneAsPrev && shotIndex > 0) {
                 const prevShot = list[shotIndex - 1];
                 if (prevShot?.videoUrl) {
                     try {
@@ -437,19 +484,40 @@ export function CanvasEcommerceVideoModal({
                 ...config,
                 model: config.videoModel || "muse-video",
                 size: state.aspectRatio,
-                videoSeconds: String(Math.min(10, Math.max(4, shot.duration || 6))),
+                videoSeconds: String(Math.min(10, Math.max(3, shot.duration || 5))),
                 vquality: config.vquality || "720",
                 videoFps: "30",
-                videoMode: "strict",
+                videoMode: "frames_strict",
                 videoGenerateAudio: "off",
             };
-            const promptText =
-                shot.sameSceneAsPrev && refs.length > 1
-                    ? `承接第一张上一镜结尾画面继续拍摄，产品外观严格保持第二张商品参考图一致：${shot.visualPrompt}`
-                    : shot.visualPrompt;
+            const biblePrefix = state.productAnalysis?.visualBible ? `【全片统一视觉锚点】${state.productAnalysis.visualBible}\n` : "";
+            const frameGuide = shot.keyframeUrl
+                ? "请严格以[图1]首帧定妆图作为起始画面，产品外观细节严格以[图2]原始商品主图为准："
+                : shot.sameSceneAsPrev && refs.length > 1
+                  ? "请严格以[图1]上一镜结尾画面作为本镜首帧承接，产品外观细节严格以[图2]原始商品主图为准："
+                  : "";
+            const promptText = `${biblePrefix}${frameGuide}${shot.visualPrompt}`;
 
-            const task = await createVideoGenerationTask(shotConfig, promptText, refs);
+            const useShared = state.useSharedThread !== false;
+            const threadUrlToUse = useShared ? sharedThreadRef?.threadUrl || state.sharedThreadUrl : undefined;
+            const accountIdToUse = useShared ? sharedThreadRef?.accountId || state.sharedAccountId : undefined;
+
+            const task = await createVideoGenerationTask(shotConfig, promptText, refs, {
+                threadUrl: threadUrlToUse,
+                accountId: accountIdToUse,
+            });
             const rawRes = await waitForVideoGenerationTask(shotConfig, task);
+            if (useShared && rawRes.museThreadUrl) {
+                if (sharedThreadRef) {
+                    sharedThreadRef.threadUrl = rawRes.museThreadUrl;
+                    sharedThreadRef.accountId = rawRes.museAccountId || sharedThreadRef.accountId;
+                }
+                updateState((prev) => ({
+                    ...prev,
+                    sharedThreadUrl: rawRes.museThreadUrl || prev.sharedThreadUrl,
+                    sharedAccountId: rawRes.museAccountId || prev.sharedAccountId,
+                }));
+            }
             const stored = await storeGeneratedVideo(rawRes);
             const updated: EcommerceShot = {
                 ...shot,
@@ -478,9 +546,10 @@ export function CanvasEcommerceVideoModal({
         setBatchGenerating(true);
         try {
             const working = [...state.shots];
+            const sharedRef = { threadUrl: state.sharedThreadUrl, accountId: state.sharedAccountId };
             for (let i = 0; i < working.length; i += 1) {
                 if (working[i].status === "done" && working[i].videoUrl) continue;
-                const result = await generateSingleShot(i, working);
+                const result = await generateSingleShot(i, working, sharedRef);
                 if (result) working[i] = result;
             }
             message.success("分镜队列处理完成");
@@ -831,6 +900,32 @@ export function CanvasEcommerceVideoModal({
                                     <div className="text-stone-200">{state.productAnalysis.targetUserAndScenario}</div>
                                 </div>
                             </div>
+                            <div className="mt-2 rounded-lg border border-emerald-500/25 bg-emerald-500/[0.06] p-2.5 text-xs">
+                                <div className="mb-1 flex items-center justify-between text-[11px] text-emerald-300">
+                                    <span>全片视觉锚点（自动注入每一镜，锁死台面材质、统一光线色温与产品硬结构）</span>
+                                    <Checkbox
+                                        checked={state.useSharedThread !== false}
+                                        onChange={(e) => updateState((prev) => ({ ...prev, useSharedThread: e.target.checked }))}
+                                    >
+                                        <span className="inline-flex items-center gap-1 text-[11px] text-emerald-200">
+                                            <Link2 className="size-3" />
+                                            全片同线程连跑{state.sharedThreadUrl ? "（已绑定）" : ""}
+                                        </span>
+                                    </Checkbox>
+                                </div>
+                                <Input.TextArea
+                                    rows={2}
+                                    value={state.productAnalysis.visualBible || ""}
+                                    onChange={(e) =>
+                                        updateState((prev) =>
+                                            prev.productAnalysis
+                                                ? { ...prev, productAnalysis: { ...prev.productAnalysis, visualBible: e.target.value } }
+                                                : prev,
+                                        )
+                                    }
+                                    placeholder="例如：深灰磨砂石台，统一柔和自然暖光（禁止冷蓝偏色），产品保持黑色碳纤维弧形握把+橙色螺丝+左端圆球+右端弯刃"
+                                />
+                            </div>
                             {state.productAnalysis.visualEvidenceMap.length > 0 ? (
                                 <div className="mt-2 rounded-lg border border-white/10 bg-black/25 p-2.5 text-xs">
                                     <div className="mb-1.5 text-[11px] text-stone-400">卖点 → 可拍画面「演」法对照</div>
@@ -893,6 +988,16 @@ export function CanvasEcommerceVideoModal({
                                     >
                                         加一镜
                                     </Button>
+                                    <Tooltip title="方案D（高配一致）：先几秒钟出齐全部首帧定妆图，肉眼核对产品与色调统一后再转视频">
+                                        <Button
+                                            size="small"
+                                            icon={batchKeyframing ? <LoaderCircle className="size-3.5 animate-spin" /> : <ImageIcon className="size-3.5 text-amber-400" />}
+                                            disabled={batchKeyframing}
+                                            onClick={() => void handleGenerateAllKeyframes()}
+                                        >
+                                            {batchKeyframing ? "生成首帧图中..." : "先出全部首帧图"}
+                                        </Button>
+                                    </Tooltip>
                                     <Tooltip title="把分镜表拆成画布上的独立视频节点并自动连线参考图与尾帧，可自由连入更多节点、和 Muse 对话改稿，生成完再回这里合成成片">
                                         <Button
                                             size="small"
@@ -999,6 +1104,14 @@ export function CanvasEcommerceVideoModal({
                                                 <div className="flex items-center gap-1.5">
                                                     <Button
                                                         size="small"
+                                                        disabled={shot.keyframeStatus === "generating" || batchKeyframing}
+                                                        icon={shot.keyframeStatus === "generating" ? <LoaderCircle className="size-3 animate-spin" /> : <ImageIcon className="size-3 text-amber-400" />}
+                                                        onClick={() => void generateSingleKeyframe(idx)}
+                                                    >
+                                                        {shot.keyframeUrl ? "重刷首帧" : "出首帧图"}
+                                                    </Button>
+                                                    <Button
+                                                        size="small"
                                                         disabled={activeAudioShotId === shot.id || !shot.voiceover.trim()}
                                                         icon={activeAudioShotId === shot.id ? <LoaderCircle className="size-3 animate-spin" /> : <Volume2 className="size-3" />}
                                                         onClick={() => void synthesizeSingleVoice(shot)}
@@ -1094,6 +1207,13 @@ export function CanvasEcommerceVideoModal({
                                                         <div className="px-2 py-4 text-center text-xs text-red-400">
                                                             <div>生成失败：{shot.error}</div>
                                                             <div className="mt-1 text-stone-400">可点击右上角「生成本镜」单独重试</div>
+                                                        </div>
+                                                    ) : shot.keyframeUrl ? (
+                                                        <div className="flex flex-col items-center gap-1">
+                                                            <img src={shot.keyframeUrl} alt="" className="max-h-32 rounded object-contain" />
+                                                            <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] text-emerald-300">
+                                                                ✓ 首帧定妆图已锁定（将与商品主图双传生成）
+                                                            </span>
                                                         </div>
                                                     ) : refImg ? (
                                                         <div className="flex flex-col items-center gap-1">
