@@ -7,7 +7,7 @@ import { useTranslation } from "react-i18next";
 
 import { requestEdit, requestGeneration, requestImageQuestion } from "@/services/api/image";
 import { requestAudioGeneration, storeGeneratedAudio } from "@/services/api/audio";
-import { createVideoGenerationTask, isMuseNeedInputError, isVideoTaskFailed, sendMuseFollowup, storeGeneratedVideo, waitForVideoGenerationTask } from "@/services/api/video";
+import { createVideoGenerationTask, isMuseNeedInputError, isVideoTaskFailed, openMuseInspectWindow, sendMuseFollowup, storeGeneratedVideo, waitForVideoGenerationTask } from "@/services/api/video";
 import { defaultConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { ensureImagePreview, uploadImage } from "@/services/image-storage";
 import { uploadMediaFile, type UploadedFile } from "@/services/file-storage";
@@ -4762,6 +4762,21 @@ function InfiniteCanvasPage() {
                     onGenerateImage={generateImageFromTextNode}
                     onDirectorFromText={handleOpenDirectorFromText}
                     onCaptureLastFrame={(node) => void captureVideoNodeFrame(node.id, "last")}
+                    onOpenMuseWindow={async (targetNode) => {
+                        const hide = message.loading("正在打开本机 Muse 浏览器窗口...", 0);
+                        try {
+                            await openMuseInspectWindow(effectiveConfig, {
+                                taskId: targetNode.metadata?.videoTaskId,
+                                accountId: targetNode.metadata?.museAccountId,
+                                threadUrl: targetNode.metadata?.museThreadUrl,
+                            });
+                            hide();
+                            message.success("已打开 Muse 窗口，可直接查看实时生成进度与对话");
+                        } catch (err) {
+                            hide();
+                            message.error(err instanceof Error ? err.message : "打开 Muse 窗口失败");
+                        }
+                    }}
                     onUpload={(node) => handleUploadRequest(node.id)}
                     onDownload={downloadNodeImage}
                     onSaveAsset={(node) => void saveNodeAsset(node)}
@@ -5224,6 +5239,9 @@ function InfiniteCanvasPage() {
                     onClose={() => {
                         setEcommerceModalOpen(false);
                         setEcommerceEditingNodeId(null);
+                    }}
+                    onTriggerCanvasShotGenerate={(canvasNodeId, prompt) => {
+                        void handleGenerateNode(canvasNodeId, "video", prompt);
                     }}
                     onDeployToCanvas={(projectState) => {
                         const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);

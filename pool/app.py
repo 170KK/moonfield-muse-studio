@@ -2480,8 +2480,7 @@ def list_accounts(_=Depends(auth)):
     return {"accounts": accounts, "stats": store.stats(), "inspecting": _INSPECT_STATE.get("aid")}
 
 
-@app.post("/admin/accounts/{aid}/inspect")
-def inspect_account(aid: str, _=Depends(auth)):
+def _open_inspect_window(aid: str, target_url: str | None = None):
     acc = store.get_account(aid)
     if not acc:
         raise HTTPException(404, "账号不存在")
@@ -2509,6 +2508,7 @@ def inspect_account(aid: str, _=Depends(auth)):
         args.insert(-1, f"--proxy-server={acc['proxy']['server']}")
     proc = _spawn_desktop_chrome(args, debug_port=debug_port)
     _INSPECT_STATE.update({"proc": proc, "port": debug_port, "aid": aid, "profile": profile_dir, "ts": time.time()})
+    nav_url = target_url if (target_url and target_url.startswith("https://muse.ai/")) else "https://muse.ai/"
     try:
         import requests as _req
         for _ in range(60):
@@ -2545,7 +2545,7 @@ def inspect_account(aid: str, _=Depends(auth)):
                                 cdp.send("Network.setCookie", item)
                             except Exception:
                                 pass
-                    cdp.send("Page.navigate", {"url": "https://muse.ai/"})
+                    cdp.send("Page.navigate", {"url": nav_url})
                     try:
                         cdp.send("Page.bringToFront")
                     except Exception:
@@ -2557,7 +2557,38 @@ def inspect_account(aid: str, _=Depends(auth)):
                 continue
     except Exception:
         pass
-    return {"ok": True, "id": aid}
+    return {"ok": True, "id": aid, "url": nav_url}
+
+
+@app.post("/admin/accounts/{aid}/inspect")
+def inspect_account(aid: str, _=Depends(auth)):
+    return _open_inspect_window(aid)
+
+
+class MuseInspectRequest(BaseModel):
+    task_id: str | None = None
+    account_id: str | None = None
+    thread_url: str | None = None
+
+
+@app.post("/v1/muse/inspect")
+def inspect_muse_from_canvas(req: MuseInspectRequest, _=Depends(auth)):
+    """[Muse Studio] 从画布节点直接打开对应账号的 Muse 浏览器窗口查看实时进度与对话。"""
+    aid = (req.account_id or "").strip()
+    turl = (req.thread_url or "").strip()
+    if req.task_id:
+        t = store.get_task(req.task_id)
+        if t:
+            if not aid and t.get("account"):
+                aid = str(t.get("account"))
+            if not turl and t.get("thread_url"):
+                turl = str(t.get("thread_url"))
+    if not aid:
+        enabled = [a for a in store.list_accounts() if a.get("enabled", True) and a.get("cookies")]
+        if not enabled:
+            raise HTTPException(400, "号池里没有可用账号")
+        aid = enabled[0]["id"]
+    return _open_inspect_window(aid, target_url=turl or None)
 
 
 @app.post("/admin/accounts/inspect/close")

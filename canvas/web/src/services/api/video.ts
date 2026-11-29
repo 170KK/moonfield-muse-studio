@@ -426,6 +426,24 @@ function normalizeVideoResolution(value: string) {
     return `${resolution}p`;
 }
 
+export async function openMuseInspectWindow(
+    config: AiConfig,
+    params: { taskId?: string; accountId?: string; threadUrl?: string },
+): Promise<{ ok: boolean; id?: string; url?: string }> {
+    const selectedModel = (config.model || config.videoModel || config.imageModel || "muse-video").trim();
+    const requestConfig = resolveModelRequestConfig(config, selectedModel);
+    const res = await axios.post<{ ok: boolean; id?: string; url?: string }>(
+        aiApiUrl(requestConfig, "/muse/inspect"),
+        {
+            task_id: params.taskId || undefined,
+            account_id: params.accountId || undefined,
+            thread_url: params.threadUrl || undefined,
+        },
+        { headers: aiHeaders(requestConfig, "application/json"), timeout: 30000 },
+    );
+    return res.data;
+}
+
 export async function sendMuseFollowup(
     config: AiConfig,
     params: { threadUrl: string; accountId?: string; prompt: string; expect: "video" | "image" },

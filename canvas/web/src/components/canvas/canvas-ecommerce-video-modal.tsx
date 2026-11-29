@@ -32,6 +32,7 @@ type Props = {
     onDraftChange?: (next: EcommerceProjectState) => void;
     onClose: () => void;
     onDeployToCanvas: (projectState: EcommerceProjectState) => EcommerceProjectState;
+    onTriggerCanvasShotGenerate?: (canvasNodeId: string, prompt: string) => void;
     onComplete: (payload: {
         title: string;
         videoUrl: string;
@@ -65,6 +66,7 @@ export function CanvasEcommerceVideoModal({
     onDraftChange,
     onClose,
     onDeployToCanvas,
+    onTriggerCanvasShotGenerate,
     onComplete,
 }: Props) {
     const { message } = App.useApp();
@@ -74,6 +76,7 @@ export function CanvasEcommerceVideoModal({
     const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
 
     const [state, setState] = useState<EcommerceProjectState>(DEFAULT_STATE);
+    const [customDuration, setCustomDuration] = useState<number | null>(null);
     const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
     const [dropActive, setDropActive] = useState(false);
     const [assetPickerOpen, setAssetPickerOpen] = useState(false);
@@ -169,7 +172,7 @@ export function CanvasEcommerceVideoModal({
         }));
     }, [open, editingNode?.id]);
 
-    // 画布上已拆出的视频节点一旦生成完成，实时同步回工作台
+    // 画布上已拆出的视频节点状态（生成中/完成/失败/改提示词）实时双向同步回工作台
     useEffect(() => {
         if (!open) return;
         setState((prev) => {
@@ -177,13 +180,37 @@ export function CanvasEcommerceVideoModal({
             const nextShots = prev.shots.map((shot) => {
                 if (!shot.canvasNodeId) return shot;
                 const node = canvasNodes.find((n) => n.id === shot.canvasNodeId);
-                if (node?.metadata?.content && node.metadata.status !== "loading" && node.metadata.content !== shot.videoUrl) {
+                if (!node) return shot;
+                const nodeStatus = node.metadata?.status;
+                const nodeContent = node.metadata?.content || "";
+                const nodePrompt = node.metadata?.prompt || "";
+                const nextStatus: EcommerceShot["status"] =
+                    nodeStatus === "loading"
+                        ? "generating"
+                        : nodeContent
+                          ? "done"
+                          : nodeStatus === "error"
+                            ? "error"
+                            : shot.status === "generating"
+                              ? "idle"
+                              : shot.status;
+                const nextVideoUrl = nodeContent || shot.videoUrl;
+                const nextPrompt = nodePrompt && nodePrompt !== shot.visualPrompt ? nodePrompt : shot.visualPrompt;
+                const nextError = nodeStatus === "error" ? node.metadata?.errorDetails || "画布节点生成失败" : undefined;
+                if (
+                    nextStatus !== shot.status ||
+                    nextVideoUrl !== shot.videoUrl ||
+                    nextPrompt !== shot.visualPrompt ||
+                    nextError !== shot.error
+                ) {
                     changed = true;
                     return {
                         ...shot,
-                        status: "done" as const,
-                        videoUrl: node.metadata.content,
-                        videoStorageKey: node.metadata.storageKey,
+                        status: nextStatus,
+                        videoUrl: nextVideoUrl,
+                        videoStorageKey: node.metadata?.storageKey || shot.videoStorageKey,
+                        visualPrompt: nextPrompt,
+                        error: nextError,
                     };
                 }
                 return shot;
@@ -352,6 +379,12 @@ export function CanvasEcommerceVideoModal({
                 message.warning(`第 ${shotIndex + 1} 镜已开启「承接上一镜尾帧」，请先等第 ${shotIndex} 镜生成完成后再生成本镜`);
                 return null;
             }
+        }
+        // 若已拆成画布节点，直接驱动画布节点生成（完整带上画布新连入的参考图/模特图）
+        if (shot.canvasNodeId && onTriggerCanvasShotGenerate && canvasNodes.some((n) => n.id === shot.canvasNodeId)) {
+            onTriggerCanvasShotGenerate(shot.canvasNodeId, shot.visualPrompt);
+            message.info(`已触发画布第 ${shotIndex + 1} 镜节点生成，完成后将自动同步到工作台`);
+            return null;
         }
         updateShot(shot.id, { status: "generating", error: undefined });
         try {
@@ -656,23 +689,42 @@ export function CanvasEcommerceVideoModal({
                             />
                             <div className="flex items-center gap-1.5">
                                 <span className="shrink-0 text-xs text-stone-400">时长</span>
-                                {[15, 30, 60].map((sec) => (
-                                    <Button
-                                        key={sec}
-                                        size="small"
-                                        type={state.targetDuration === sec ? "primary" : "default"}
-                                        onClick={() => updateState((prev) => ({ ...prev, targetDuration: sec }))}
-                                    >
-                                        {sec}秒
-                                    </Button>
-                                ))}
+                                {[15, 30, 60].map((sec) => {
+                                    const active = customDuration === null && state.targetDuration === sec;
+                                    return (
+                                        <button
+                                            key={sec}
+                                            type="button"
+                                            onClick={() => {
+                                                setCustomDuration(null);
+                                                updateState((prev) => ({ ...prev, targetDuration: sec }));
+                                            }}
+                                            className={`h-6 cursor-pointer rounded-md border px-2 text-xs transition ${
+                                                active
+                                                    ? "border-emerald-400 bg-emerald-500/20 font-semibold text-emerald-300"
+                                                    : "border-white/15 bg-white/5 text-stone-300 hover:border-white/30 hover:text-white"
+                                            }`}
+                                        >
+                                            {sec}秒
+                                        </button>
+                                    );
+                                })}
                                 <InputNumber
                                     size="small"
                                     min={5}
                                     max={180}
-                                    value={state.targetDuration}
-                                    onChange={(val) => updateState((prev) => ({ ...prev, targetDuration: Math.max(5, Math.min(180, Number(val) || 15)) }))}
-                                    style={{ width: 72 }}
+                                    placeholder="自定义"
+                                    value={customDuration}
+                                    onChange={(val) => {
+                                        if (val === null || val === undefined) {
+                                            setCustomDuration(null);
+                                            return;
+                                        }
+                                        const clamped = Math.max(5, Math.min(180, Number(val) || 15));
+                                        setCustomDuration(clamped);
+                                        updateState((prev) => ({ ...prev, targetDuration: clamped }));
+                                    }}
+                                    style={{ width: 82 }}
                                     suffix="秒"
                                 />
                             </div>
@@ -786,6 +838,12 @@ export function CanvasEcommerceVideoModal({
                                     </Button>
                                 </div>
                             </div>
+
+                            {state.shots.some((s) => Boolean(s.canvasNodeId)) ? (
+                                <div className="mb-3 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-[11px] leading-5 text-sky-200">
+                                    已与画布视频节点双向联动：画布节点先生成纯画面，生成状态与成片会自动同步到这里；你选的配音音色（{ECOMMERCE_VOICES.find((v) => v.value === state.voice)?.label || state.voice}）与口播字幕已完整保留，各镜出片后直接点下方「合成带货成片」即可自动配音拉齐并烧录字幕。
+                                </div>
+                            ) : null}
 
                             <div className="flex flex-col gap-3">
                                 {state.shots.map((shot, idx) => {
