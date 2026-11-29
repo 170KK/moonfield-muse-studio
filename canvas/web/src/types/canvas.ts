@@ -60,6 +60,7 @@ export type MuseChatMessage = {
     id: string;
     role: "user" | "muse";
     text: string;
+    options?: string[];
     mediaUrl?: string;
     mediaKind?: "video" | "image";
     createdAt: string;

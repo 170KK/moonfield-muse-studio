@@ -52,7 +52,7 @@ from config import CFG
 from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
-                    MuseModelRefusalError, RefImageSafetyError, reference_kind)
+                    MuseModelRefusalError, MuseNeedInputError, RefImageSafetyError, reference_kind)
 from engine import MuseProxyError, MuseSessionUnavailable
 from store import Store, account_expiry, min_expiry
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
@@ -1314,6 +1314,10 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 store.mark(cur_acc["id"], True, "")
                 _sync_cookies(cur_acc["id"])
                 return res, cur_acc["id"]
+            except MuseNeedInputError as exc:
+                exc.account_id = cur_acc["id"]
+                store.mark(cur_acc["id"], True, "")
+                raise exc
             except MuseAuthError as exc:
                 last_exc = exc
                 store.mark(cur_acc["id"], False, str(exc))
@@ -1588,6 +1592,15 @@ async def images_edits(request: Request, _=Depends(auth)):
         res, _acc = await asyncio.to_thread(
             _run_generation, full_prompt, "image", gen_timeout,
             reference_images=ref_image_data)
+    except MuseNeedInputError as exc:
+        return {
+            "needs_input": True,
+            "thread_url": exc.thread_url or "",
+            "account": exc.account_id or "",
+            "reply_text": exc.reply_text or str(exc),
+            "options": exc.options or [],
+            "error": {"message": exc.reply_text or str(exc)},
+        }
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc)) from exc
     except MuseGenerationError as exc:
@@ -1694,6 +1707,17 @@ async def create_video(request: Request, _=Depends(auth)):
                                       "bytes": res["size"], "kind": res["kind"],
                                       "thread_url": res.get("thread_url") or "",
                                       "reply_text": res.get("reply_text") or ""})
+        except MuseNeedInputError as exc:
+            store.update_task(
+                task["id"], status="needs_input",
+                **timing.finish(),
+                error=exc.reply_text or str(exc),
+                needs_input=True,
+                thread_url=exc.thread_url or "",
+                account=exc.account_id or "",
+                reply_text=exc.reply_text or str(exc),
+                options=exc.options or [],
+            )
         except Exception as exc:  # noqa: BLE001
             store.update_task(task["id"], status="failed",
                               **timing.finish(), error=str(exc))
@@ -1775,6 +1799,7 @@ async def create_muse_followup(req: MuseFollowupRequest, _=Depends(auth)):
                     media_kind="text",
                     thread_url=res.get("thread_url") or thread_url,
                     reply_text=res.get("reply_text") or "",
+                    options=res.get("options") or [],
                 )
             else:
                 murl = media_url(res["filename"])
@@ -1785,9 +1810,19 @@ async def create_muse_followup(req: MuseFollowupRequest, _=Depends(auth)):
                     url=murl,
                     thread_url=res.get("thread_url") or thread_url,
                     reply_text=res.get("reply_text") or "",
+                    options=res.get("options") or [],
                     result={"url": murl, "filename": res["filename"],
                             "bytes": res["size"], "kind": res.get("kind") or expect},
                 )
+        except MuseNeedInputError as exc:
+            store.update_task(
+                task["id"], status="completed", progress=100, account=exc.account_id or req.account_id or "",
+                **timing.finish(),
+                media_kind="text",
+                thread_url=exc.thread_url or thread_url,
+                reply_text=exc.reply_text or str(exc),
+                options=exc.options or [],
+            )
         except Exception as exc:  # noqa: BLE001
             store.update_task(task["id"], status="failed", **timing.finish(), error=str(exc))
 

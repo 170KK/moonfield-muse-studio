@@ -93,10 +93,10 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
                 <div className="min-w-0 flex-1">
                     <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onStartSelection={onStartReferenceSelection} onPickFromAssets={onPickReferenceFromAssets} />
                 </div>
-                {((mode === "video" && hasVideoContent) || (mode === "image" && hasImageContent)) ? (
+                {((mode === "video" && (hasVideoContent || Boolean(node.metadata?.museThreadUrl))) || (mode === "image" && (hasImageContent || Boolean(node.metadata?.museThreadUrl)))) ? (
                     <div className="mt-5 flex shrink-0 items-center gap-1.5">
-                        {mode === "video" && onOpenMuseChat ? (
-                            <Tooltip title={node.metadata?.museThreadUrl ? "在当前 Muse 原线程里继续对话改稿，新视频自动回填到画布" : "打开 Muse 对话改稿面板"}>
+                        {(mode === "video" || mode === "image") && onOpenMuseChat ? (
+                            <Tooltip title={node.metadata?.museThreadUrl ? "在当前 Muse 原线程里继续对话/选择选项，新成果自动回填到画布" : "打开 Muse 对话改稿面板"}>
                                 <Button
                                     size="small"
                                     type="default"
@@ -108,7 +108,7 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
                                 </Button>
                             </Tooltip>
                         ) : null}
-                        {onRegenerateInPlace ? (
+                        {((mode === "video" && hasVideoContent) || (mode === "image" && hasImageContent)) && onRegenerateInPlace ? (
                             <Tooltip title={mode === "video" ? "在当前视频卡上重新生成一版并叠加保留原视频（可设为主视频或创建副本）" : "不带原图参考，仅按当前提示词与上游参考图重新生成一版并叠加保留原图"}>
                                 <Button
                                     size="small"

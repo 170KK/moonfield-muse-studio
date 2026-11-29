@@ -23,12 +23,33 @@ type VideoResponse = {
     account?: string;
     reply_text?: string;
     media_kind?: string;
+    needs_input?: boolean;
+    options?: string[];
 };
 type ApiVideoResponse = VideoResponse | { code?: number | string; data?: VideoResponse | null; msg?: string; message?: string; error?: { message?: string } };
 type ApiEnvelope<T> = T | { code?: number | string; data?: T | null; msg?: string; message?: string; error?: { message?: string } };
 type RequestOptions = { signal?: AbortSignal };
 type VideoMediaOptions = RequestOptions & { videos?: ReferenceVideo[]; audios?: ReferenceAudio[] };
 const apiText = (key: string, options?: Record<string, unknown>) => i18n.t(`apiErrors.${key}`, options);
+
+export class MuseNeedInputClientError extends Error {
+    threadUrl: string;
+    accountId?: string;
+    replyText: string;
+    options: string[];
+    constructor(payload: { threadUrl: string; accountId?: string; replyText: string; options?: string[] }) {
+        super(payload.replyText || "Muse 需要你确认或选择选项后继续生成");
+        this.name = "MuseNeedInputClientError";
+        this.threadUrl = payload.threadUrl;
+        this.accountId = payload.accountId;
+        this.replyText = payload.replyText;
+        this.options = payload.options || [];
+    }
+}
+
+export function isMuseNeedInputError(error: unknown): error is MuseNeedInputClientError {
+    return error instanceof MuseNeedInputClientError || (error instanceof Error && error.name === "MuseNeedInputClientError");
+}
 
 export type VideoGenerationResult = {
     blob?: Blob;
@@ -41,6 +62,7 @@ export type VideoGenerationResult = {
 export type MuseFollowupResult = {
     kind: "video" | "image" | "text";
     replyText: string;
+    options?: string[];
     threadUrl: string;
     accountId?: string;
     blob?: Blob;
@@ -55,7 +77,11 @@ type GeminiVideoOperation = {
     error?: { message?: string };
     response?: { generateVideoResponse?: { generatedSamples?: Array<{ video?: { uri?: string } }> } };
 };
-export type VideoGenerationTaskState = { status: "pending" } | { status: "completed"; result: VideoGenerationResult } | { status: "failed"; error: string };
+export type VideoGenerationTaskState =
+    | { status: "pending" }
+    | { status: "completed"; result: VideoGenerationResult }
+    | { status: "needs_input"; threadUrl: string; accountId?: string; replyText: string; options: string[] }
+    | { status: "failed"; error: string };
 
 /** Results for scripted (plugin) video models, which run their own create+poll in one shot at task creation. */
 const pluginVideoResults = new Map<string, VideoGenerationResult>();
@@ -80,12 +106,20 @@ export async function waitForVideoGenerationTask(config: AiConfig, task: VideoGe
         try {
             const state = await pollVideoGenerationTask(config, task, options);
             if (state.status === "completed") return state.result;
+            if (state.status === "needs_input") {
+                throw new MuseNeedInputClientError({
+                    threadUrl: state.threadUrl,
+                    accountId: state.accountId,
+                    replyText: state.replyText,
+                    options: state.options,
+                });
+            }
             if (state.status === "failed") throw videoTaskFailed(state.error);
         } catch (error) {
             if (options?.signal?.aborted || (error instanceof DOMException && error.name === "AbortError")) {
                 throw error;
             }
-            if (isVideoTaskFailed(error)) throw error;
+            if (isVideoTaskFailed(error) || isMuseNeedInputError(error)) throw error;
             // 仅在网络短暂抖动时等待后继续轮询，直到后端返回完成/失败或用户主动停止
         }
         await delay(2500, options?.signal);
@@ -239,6 +273,15 @@ async function pollOpenAIVideoTask(config: AiConfig, task: VideoGenerationTask, 
             const content = await axios.get<Blob>(aiApiUrl(config, `/videos/${task.id}/content`), { headers: aiHeaders(config), responseType: "blob", signal: options?.signal });
             await assertVideoBlob(content.data);
             return { status: "completed", result: { blob: content.data, ...museMeta } };
+        }
+        if (video.status === "needs_input" || video.needs_input) {
+            return {
+                status: "needs_input",
+                threadUrl: video.thread_url || "",
+                accountId: video.account || undefined,
+                replyText: video.reply_text || readApiErrorMessage(video.error?.message) || "Muse 需要你确认或选择选项",
+                options: Array.isArray(video.options) ? video.options : [],
+            };
         }
         if (video.status === "failed" || video.status === "cancelled") return { status: "failed", error: readApiErrorMessage(video.error?.message) || apiText("videoGenerationFailed") };
         return { status: "pending" };
@@ -430,17 +473,26 @@ export async function sendMuseFollowup(
                     };
                 }
                 if (mediaKind === "image" && mediaUrl) {
+                    let dataUrl = mediaUrl;
+                    try {
+                        const imgRes = await axios.get<Blob>(withLocalProxy(mediaUrl), { responseType: "blob", signal: options?.signal });
+                        dataUrl = await readFileAsDataUrl(new File([imgRes.data], "muse.png", { type: imgRes.data.type || "image/png" }));
+                    } catch {
+                        // fallback to url
+                    }
                     return {
                         kind: "image",
                         replyText: state.reply_text || "",
+                        options: Array.isArray(state.options) ? state.options : [],
                         threadUrl: state.thread_url || params.threadUrl,
                         accountId: state.account || params.accountId,
-                        url: mediaUrl,
+                        url: dataUrl,
                     };
                 }
                 return {
                     kind: "text",
                     replyText: state.reply_text || "Muse 已回复，但未生成新的媒体文件。",
+                    options: Array.isArray(state.options) ? state.options : [],
                     threadUrl: state.thread_url || params.threadUrl,
                     accountId: state.account || params.accountId,
                 };

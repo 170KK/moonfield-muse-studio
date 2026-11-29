@@ -3,6 +3,7 @@ import axios from "axios";
 import i18n from "@/i18n";
 import { buildApiUrl, resolveModelRequestConfig, resolveModelScript, withLocalProxy, type AiConfig, type ModelChannel } from "@/stores/use-config-store";
 import { normalizePluginImages, runModelPlugin } from "./model-plugin";
+import { isMuseNeedInputError, MuseNeedInputClientError } from "./video";
 import { nanoid } from "nanoid";
 import { dataUrlToFile } from "@/lib/image-utils";
 import { buildImageReferencePromptText } from "@/lib/image-reference-prompt";
@@ -744,9 +745,19 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
                 timeout: IMAGE_REQUEST_TIMEOUT_MS,
             },
         );
+        const raw = response.data as unknown as { needs_input?: boolean; thread_url?: string; account?: string; reply_text?: string; options?: string[] };
+        if (raw?.needs_input) {
+            throw new MuseNeedInputClientError({
+                threadUrl: raw.thread_url || "",
+                accountId: raw.account || undefined,
+                replyText: raw.reply_text || "Muse 需要你确认或选择选项",
+                options: Array.isArray(raw.options) ? raw.options : [],
+            });
+        }
         const images = await parseImagePayload(response.data);
         return images;
     } catch (error) {
+        if (isMuseNeedInputError(error)) throw error;
         throw new Error(readAxiosError(error, apiText("requestFailed")));
     }
 }
@@ -811,9 +822,19 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
 
     try {
         const response = await axios.post<ImageApiResponse>(aiApiUrl(requestConfig, "/images/edits"), formData, { headers: aiHeaders(requestConfig), signal: options?.signal, timeout: IMAGE_REQUEST_TIMEOUT_MS });
+        const raw = response.data as unknown as { needs_input?: boolean; thread_url?: string; account?: string; reply_text?: string; options?: string[] };
+        if (raw?.needs_input) {
+            throw new MuseNeedInputClientError({
+                threadUrl: raw.thread_url || "",
+                accountId: raw.account || undefined,
+                replyText: raw.reply_text || "Muse 需要你确认或选择选项",
+                options: Array.isArray(raw.options) ? raw.options : [],
+            });
+        }
         const images = await parseImagePayload(response.data);
         return images;
     } catch (error) {
+        if (isMuseNeedInputError(error)) throw error;
         throw new Error(readAxiosError(error, apiText("requestFailed")));
     }
 }

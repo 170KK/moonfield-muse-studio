@@ -7,7 +7,7 @@ import { useTranslation } from "react-i18next";
 
 import { requestEdit, requestGeneration, requestImageQuestion } from "@/services/api/image";
 import { requestAudioGeneration, storeGeneratedAudio } from "@/services/api/audio";
-import { createVideoGenerationTask, isVideoTaskFailed, sendMuseFollowup, storeGeneratedVideo, waitForVideoGenerationTask } from "@/services/api/video";
+import { createVideoGenerationTask, isMuseNeedInputError, isVideoTaskFailed, sendMuseFollowup, storeGeneratedVideo, waitForVideoGenerationTask } from "@/services/api/video";
 import { defaultConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { ensureImagePreview, uploadImage } from "@/services/image-storage";
 import { uploadMediaFile, type UploadedFile } from "@/services/file-storage";
@@ -426,11 +426,60 @@ function InfiniteCanvasPage() {
                         }),
                     );
                     message.success("Muse 已生成新版本并自动更新到画布！");
+                } else if (result.kind === "image" && result.url) {
+                    const stored = await uploadImage(result.url);
+                    const imgId = nanoid();
+                    const museMsg = {
+                        id: nanoid(),
+                        role: "muse" as const,
+                        text: result.replyText || "已按你的选择生成图片，并自动更新到画布节点。",
+                        mediaUrl: stored.url,
+                        mediaKind: "image" as const,
+                        createdAt: new Date().toISOString(),
+                    };
+                    setNodes((prev) =>
+                        prev.map((item) => {
+                            if (item.id !== nodeId) return item;
+                            const prevImages = item.metadata?.images || [];
+                            const nextImage = {
+                                id: imgId,
+                                status: NODE_STATUS_SUCCESS,
+                                content: stored.url,
+                                storageKey: stored.storageKey,
+                                bytes: stored.bytes,
+                                mimeType: stored.mimeType,
+                                naturalWidth: stored.width,
+                                naturalHeight: stored.height,
+                            };
+                            return {
+                                ...item,
+                                metadata: {
+                                    ...item.metadata,
+                                    status: NODE_STATUS_SUCCESS,
+                                    errorDetails: undefined,
+                                    content: stored.url,
+                                    storageKey: stored.storageKey,
+                                    bytes: stored.bytes,
+                                    mimeType: stored.mimeType,
+                                    naturalWidth: stored.width,
+                                    naturalHeight: stored.height,
+                                    images: [...prevImages, nextImage],
+                                    primaryImageId: imgId,
+                                    museThreadUrl: result.threadUrl || threadUrl,
+                                    museAccountId: result.accountId || item.metadata?.museAccountId,
+                                    museReplyText: result.replyText || item.metadata?.museReplyText,
+                                    museChatHistory: [...(item.metadata?.museChatHistory || []), museMsg],
+                                },
+                            };
+                        }),
+                    );
+                    message.success("Muse 已生成新图片并自动更新到画布！");
                 } else {
                     const museMsg = {
                         id: nanoid(),
                         role: "muse" as const,
                         text: result.replyText || "Muse 已回复。",
+                        ...(result.options?.length ? { options: result.options } : {}),
                         createdAt: new Date().toISOString(),
                     };
                     setNodes((prev) =>
@@ -499,6 +548,41 @@ function InfiniteCanvasPage() {
                 );
             } catch (error) {
                 if (isGenerationCanceled(error)) return;
+                if (isMuseNeedInputError(error)) {
+                    const targetId = node.id;
+                    const now = new Date().toISOString();
+                    setNodes((prev) =>
+                        prev.map((node) => {
+                            if (node.id !== targetId) return node;
+                            const prevHistory = node.metadata?.museChatHistory || [];
+                            return {
+                                ...node,
+                                metadata: {
+                                    ...node.metadata,
+                                    status: node.metadata?.content ? NODE_STATUS_SUCCESS : NODE_STATUS_IDLE,
+                                    errorDetails: undefined,
+                                    videoTaskId: undefined,
+                                    museThreadUrl: error.threadUrl || node.metadata?.museThreadUrl,
+                                    museAccountId: error.accountId || node.metadata?.museAccountId,
+                                    museReplyText: error.replyText,
+                                    museChatHistory: [
+                                        ...prevHistory,
+                                        {
+                                            id: nanoid(),
+                                            role: "muse" as const,
+                                            text: error.replyText,
+                                            ...(error.options?.length ? { options: error.options } : {}),
+                                            createdAt: now,
+                                        },
+                                    ],
+                                },
+                            };
+                        }),
+                    );
+                    setMuseChatNodeId(targetId);
+                    message.info("Muse 返回了选项/确认提示，请在弹窗中选择后继续生成");
+                    return;
+                }
                 const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.generationFailed");
                 message.error(errorDetails);
                 setNodes((prev) =>
@@ -2603,6 +2687,41 @@ function InfiniteCanvasPage() {
                 setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), prompt, ...generationMetadata } } : item)));
             } catch (error) {
                 if (isGenerationCanceled(error)) return;
+                if (isMuseNeedInputError(error)) {
+                    const targetId = childId;
+                    const now = new Date().toISOString();
+                    setNodes((prev) =>
+                        prev.map((node) => {
+                            if (node.id !== targetId) return node;
+                            const prevHistory = node.metadata?.museChatHistory || [];
+                            return {
+                                ...node,
+                                metadata: {
+                                    ...node.metadata,
+                                    status: node.metadata?.content ? NODE_STATUS_SUCCESS : NODE_STATUS_IDLE,
+                                    errorDetails: undefined,
+                                    videoTaskId: undefined,
+                                    museThreadUrl: error.threadUrl || node.metadata?.museThreadUrl,
+                                    museAccountId: error.accountId || node.metadata?.museAccountId,
+                                    museReplyText: error.replyText,
+                                    museChatHistory: [
+                                        ...prevHistory,
+                                        {
+                                            id: nanoid(),
+                                            role: "muse" as const,
+                                            text: error.replyText,
+                                            ...(error.options?.length ? { options: error.options } : {}),
+                                            createdAt: now,
+                                        },
+                                    ],
+                                },
+                            };
+                        }),
+                    );
+                    setMuseChatNodeId(targetId);
+                    message.info("Muse 返回了选项/确认提示，请在弹窗中选择后继续生成");
+                    return;
+                }
                 const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.generationFailed");
                 setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails } } : item)));
             } finally {
@@ -3331,6 +3450,41 @@ function InfiniteCanvasPage() {
                 );
             } catch (error) {
                 if (isGenerationCanceled(error)) return;
+                if (isMuseNeedInputError(error)) {
+                    const targetId = pendingChildIds[0] || nodeId;
+                    const now = new Date().toISOString();
+                    setNodes((prev) =>
+                        prev.map((node) => {
+                            if (node.id !== targetId) return node;
+                            const prevHistory = node.metadata?.museChatHistory || [];
+                            return {
+                                ...node,
+                                metadata: {
+                                    ...node.metadata,
+                                    status: node.metadata?.content ? NODE_STATUS_SUCCESS : NODE_STATUS_IDLE,
+                                    errorDetails: undefined,
+                                    videoTaskId: undefined,
+                                    museThreadUrl: error.threadUrl || node.metadata?.museThreadUrl,
+                                    museAccountId: error.accountId || node.metadata?.museAccountId,
+                                    museReplyText: error.replyText,
+                                    museChatHistory: [
+                                        ...prevHistory,
+                                        {
+                                            id: nanoid(),
+                                            role: "muse" as const,
+                                            text: error.replyText,
+                                            ...(error.options?.length ? { options: error.options } : {}),
+                                            createdAt: now,
+                                        },
+                                    ],
+                                },
+                            };
+                        }),
+                    );
+                    setMuseChatNodeId(targetId);
+                    message.info("Muse 返回了选项/确认提示，请在弹窗中选择后继续生成");
+                    return;
+                }
                 const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.generationFailed");
                 message.error(errorDetails);
                 setNodes((prev) =>
@@ -3789,6 +3943,41 @@ function InfiniteCanvasPage() {
                 );
             } catch (error) {
                 if (isGenerationCanceled(error)) return;
+                if (isMuseNeedInputError(error)) {
+                    const targetId = node.id;
+                    const now = new Date().toISOString();
+                    setNodes((prev) =>
+                        prev.map((node) => {
+                            if (node.id !== targetId) return node;
+                            const prevHistory = node.metadata?.museChatHistory || [];
+                            return {
+                                ...node,
+                                metadata: {
+                                    ...node.metadata,
+                                    status: node.metadata?.content ? NODE_STATUS_SUCCESS : NODE_STATUS_IDLE,
+                                    errorDetails: undefined,
+                                    videoTaskId: undefined,
+                                    museThreadUrl: error.threadUrl || node.metadata?.museThreadUrl,
+                                    museAccountId: error.accountId || node.metadata?.museAccountId,
+                                    museReplyText: error.replyText,
+                                    museChatHistory: [
+                                        ...prevHistory,
+                                        {
+                                            id: nanoid(),
+                                            role: "muse" as const,
+                                            text: error.replyText,
+                                            ...(error.options?.length ? { options: error.options } : {}),
+                                            createdAt: now,
+                                        },
+                                    ],
+                                },
+                            };
+                        }),
+                    );
+                    setMuseChatNodeId(targetId);
+                    message.info("Muse 返回了选项/确认提示，请在弹窗中选择后继续生成");
+                    return;
+                }
                 const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.generationFailed");
                 message.error(errorDetails);
                 setNodes((prev) =>
@@ -3949,36 +4138,59 @@ function InfiniteCanvasPage() {
             } else if (payload.kind === "video-prompt") {
                 const spec = nodeSizeFromRatio(payload.aspect || "16:9", NODE_DEFAULT_SIZE[CanvasNodeType.Video].width, NODE_DEFAULT_SIZE[CanvasNodeType.Video].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
                 const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
+                const videoPos = insertPos || { x: center.x - spec.width / 2, y: center.y - spec.height / 2 };
                 const id = `video-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-                setNodes((prev) => [
-                    ...prev,
-                    {
-                        id,
-                        type: CanvasNodeType.Video,
-                        title: payload.title,
-                        position: insertPos || { x: center.x - spec.width / 2, y: center.y - spec.height / 2 },
-                        width: spec.width,
-                        height: spec.height,
+                const newNodes: CanvasNodeData[] = [];
+                const newConns: CanvasConnection[] = [];
+                let focusId = id;
+                if (payload.needsRef) {
+                    const imgSpec = nodeSizeFromRatio(payload.aspect || "16:9", NODE_DEFAULT_SIZE[CanvasNodeType.Image].width, NODE_DEFAULT_SIZE[CanvasNodeType.Image].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Image];
+                    const refId = `image-${Date.now()}-ref-${Math.random().toString(36).slice(2, 6)}`;
+                    newNodes.push({
+                        id: refId,
+                        type: CanvasNodeType.Image,
+                        title: `参考图（请先生成或上传）：${payload.title}`,
+                        position: { x: videoPos.x - imgSpec.width - 100, y: videoPos.y },
+                        width: imgSpec.width,
+                        height: imgSpec.height,
                         metadata: {
-                            prompt: payload.prompt,
+                            prompt: `请根据以下视频描述先生成一张高清晰度的人物/主体与场景静态首帧参考图（单张照片，无文字水印）：\n${payload.prompt.slice(0, 600)}`,
                             status: NODE_STATUS_IDLE,
-                            model: effectiveConfig.videoModel || "muse-video",
+                            model: effectiveConfig.imageModel || "muse-image",
                             size: payload.aspect || effectiveConfig.size || "16:9",
-                            seconds: String(payload.seconds || effectiveConfig.videoSeconds || "10"),
-                            vquality: effectiveConfig.vquality || "720p",
-                            fps: effectiveConfig.videoFps || "30",
-                            generateAudio: effectiveConfig.videoGenerateAudio || "on",
-                            watermark: effectiveConfig.videoWatermark || "off",
-                            videoMode: effectiveConfig.videoMode || "first_last",
                         },
-                    },
-                ]);
-                if (!keepSelection) {
-                    setSelectedNodeIds(new Set([id]));
-                    setDialogNodeId(id);
+                    });
+                    newConns.push({ id: nanoid(), fromNodeId: refId, toNodeId: id });
+                    focusId = refId;
                 }
-                createdId = id;
-                message.success(`已新建视频节点：${payload.title}`);
+                newNodes.push({
+                    id,
+                    type: CanvasNodeType.Video,
+                    title: payload.title,
+                    position: videoPos,
+                    width: spec.width,
+                    height: spec.height,
+                    metadata: {
+                        prompt: payload.prompt,
+                        status: NODE_STATUS_IDLE,
+                        model: effectiveConfig.videoModel || "muse-video",
+                        size: payload.aspect || effectiveConfig.size || "16:9",
+                        seconds: String(payload.seconds || effectiveConfig.videoSeconds || "10"),
+                        vquality: effectiveConfig.vquality || "720p",
+                        fps: effectiveConfig.videoFps || "30",
+                        generateAudio: effectiveConfig.videoGenerateAudio || "on",
+                        watermark: effectiveConfig.videoWatermark || "off",
+                        videoMode: payload.needsRef ? "strict" : effectiveConfig.videoMode || "frames",
+                    },
+                });
+                setNodes((prev) => [...prev, ...newNodes]);
+                if (newConns.length) setConnections((prev) => [...prev, ...newConns]);
+                if (!keepSelection) {
+                    setSelectedNodeIds(new Set([focusId]));
+                    setDialogNodeId(focusId);
+                }
+                createdId = focusId;
+                message.success(payload.needsRef ? `该模板需要参考图，已先创建前置参考图节点并连线（请先生成或上传参考图）` : `已新建视频节点：${payload.title}`);
             } else if (payload.kind === "video-chain") {
                 const spec = nodeSizeFromRatio(payload.aspect || "16:9", NODE_DEFAULT_SIZE[CanvasNodeType.Video].width, NODE_DEFAULT_SIZE[CanvasNodeType.Video].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
                 const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
@@ -3986,6 +4198,25 @@ function InfiniteCanvasPage() {
                 const baseY = (insertPos?.y ?? center.y - spec.height / 2);
                 const newNodes: CanvasNodeData[] = [];
                 const newConns: CanvasConnection[] = [];
+                let refId = "";
+                if (payload.needsRef) {
+                    const imgSpec = nodeSizeFromRatio(payload.aspect || "16:9", NODE_DEFAULT_SIZE[CanvasNodeType.Image].width, NODE_DEFAULT_SIZE[CanvasNodeType.Image].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Image];
+                    refId = `image-${Date.now()}-ref-${Math.random().toString(36).slice(2, 6)}`;
+                    newNodes.push({
+                        id: refId,
+                        type: CanvasNodeType.Image,
+                        title: `参考图（请先生成或上传）：${payload.title}`,
+                        position: { x: baseX - imgSpec.width - 100, y: baseY },
+                        width: imgSpec.width,
+                        height: imgSpec.height,
+                        metadata: {
+                            prompt: `请根据以下视频脚本先生成一张高清晰度的人物/主体与场景静态参考图（单张照片，无文字水印）：\n${(payload.rawPrompt || payload.segments[0]?.prompt || "").slice(0, 600)}`,
+                            status: NODE_STATUS_IDLE,
+                            model: effectiveConfig.imageModel || "muse-image",
+                            size: payload.aspect || effectiveConfig.size || "16:9",
+                        },
+                    });
+                }
                 let prevId = "";
                 for (let idx = 0; idx < payload.segments.length; idx += 1) {
                     const seg = payload.segments[idx];
@@ -4007,22 +4238,24 @@ function InfiniteCanvasPage() {
                             fps: effectiveConfig.videoFps || "30",
                             generateAudio: effectiveConfig.videoGenerateAudio || "on",
                             watermark: effectiveConfig.videoWatermark || "off",
-                            videoMode: effectiveConfig.videoMode || "first_last",
-                            continuityMode: idx === 0 ? "ref-only" : "tail-frame",
+                            videoMode: payload.needsRef ? "strict" : effectiveConfig.videoMode || "frames",
+                            continuityMode: idx === 0 ? "ref-only" : payload.needsRef ? "both" : "tail-frame",
                             remark: `${seg.id}${idx > 0 ? "（尾帧接力）" : ""}`,
                         },
                     });
+                    if (idx === 0 && refId) newConns.push({ id: nanoid(), fromNodeId: refId, toNodeId: id });
                     if (prevId) newConns.push({ id: nanoid(), fromNodeId: prevId, toNodeId: id });
                     prevId = id;
                 }
                 setNodes((prev) => [...prev, ...newNodes]);
                 if (newConns.length) setConnections((prev) => [...prev, ...newConns]);
-                if (newNodes[0] && !keepSelection) {
-                    setSelectedNodeIds(new Set([newNodes[0].id]));
-                    setDialogNodeId(newNodes[0].id);
+                const focusId = refId || newNodes[0]?.id;
+                if (focusId && !keepSelection) {
+                    setSelectedNodeIds(new Set([focusId]));
+                    setDialogNodeId(focusId);
                 }
-                createdId = newNodes[0]?.id;
-                message.success(`已自动拆分为 ${newNodes.length} 段尾帧接力视频链：${payload.title}`);
+                createdId = focusId;
+                message.success(payload.needsRef ? `该模板需要参考图，已先创建参考图节点 + ${payload.segments.length} 段尾帧接力链（请先生成或上传参考图）` : `已自动拆分为 ${newNodes.length} 段尾帧接力视频链：${payload.title}`);
             } else if (payload.kind === "video") {
                 const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Video];
                 const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);

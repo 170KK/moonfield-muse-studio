@@ -241,6 +241,17 @@ class MuseModelRefusalError(MuseGenerationError):
     """Muse completed the turn with text instead of the requested media."""
 
 
+class MuseNeedInputError(MuseModelRefusalError):
+    """Muse 暂停生成并给出了选项或确认问题，等待用户选择/确认后在原线程继续。"""
+    def __init__(self, message: str, *, thread_url: str = "", reply_text: str = "",
+                 options: list[str] | None = None, account_id: str | None = None):
+        super().__init__(message)
+        self.thread_url = thread_url
+        self.reply_text = reply_text or message
+        self.options = list(options or [])
+        self.account_id = account_id or ""
+
+
 class RefImageSafetyError(MuseGenerationError):
     """A reference image source is forbidden by the configured input policy."""
 
@@ -1411,6 +1422,15 @@ class MuseEngine:
                 else:
                     refusal_last, refusal_stable = refusal, 0
                 if refusal_stable >= 4 and elapsed > 8.0:
+                    meta = self._capture_thread_meta()
+                    if meta.get("thread_url"):
+                        full_reply = meta.get("reply_text") or refusal
+                        raise MuseNeedInputError(
+                            f"Muse 拒绝生成：{refusal}",
+                            thread_url=meta["thread_url"],
+                            reply_text=full_reply,
+                            options=self._extract_muse_options(full_reply),
+                        )
                     raise MuseModelRefusalError(f"Muse 拒绝生成：{refusal}")
             else:
                 refusal_last, refusal_stable = "", 0
@@ -1423,11 +1443,21 @@ class MuseEngine:
                         txt_stable += 1
                     else:
                         last_txt, txt_stable = cur_txt, 0
-                    stable_limit = 8 if allow_text_only else (90 if expect == "video" else 45)
-                    min_elapsed = 6.0 if allow_text_only else 20.0
+                    is_question = self._is_muse_question_or_options(cur_txt)
+                    stable_limit = 8 if (allow_text_only or is_question) else (90 if expect == "video" else 45)
+                    min_elapsed = 6.0 if (allow_text_only or is_question) else 20.0
                     if txt_stable >= stable_limit and elapsed > min_elapsed:
                         if allow_text_only:
-                            return {"_text_only": True, "reply_text": cur_txt}
+                            return {"_text_only": True, "reply_text": cur_txt, "options": self._extract_muse_options(cur_txt)}
+                        meta = self._capture_thread_meta()
+                        full_reply = meta.get("reply_text") or cur_txt
+                        if meta.get("thread_url"):
+                            raise MuseNeedInputError(
+                                full_reply,
+                                thread_url=meta["thread_url"],
+                                reply_text=full_reply,
+                                options=self._extract_muse_options(full_reply),
+                            )
                         clean = self._clean_model_text(cur_txt)
                         raise MuseGenerationError(
                             f"模型仅返回文本且长时间未出现媒体: {clean}")
@@ -1451,6 +1481,37 @@ class MuseEngine:
     def _clean_model_text(text: str, limit: int = 240) -> str:
         clean = re.sub(r"\s+", " ", text or "").strip()
         return clean[:limit]
+
+    @staticmethod
+    def _is_muse_question_or_options(text: str) -> bool:
+        if not text:
+            return False
+        return bool(re.search(
+            r"你确认后|确认吗|是否确认|是否继续|请确认|请选择|请先确认|选哪|方案\s*[12A-D]|选项\s*[12A-D]|"
+            r"还是重做|还是直接|还是用|你希望|需要我|没有产出视频文件|没有产出图片|无需重发提示词|"
+            r"我可以先|要我直接|请告诉我|"
+            r"\b(?:confirm|choose|select\s+an?\s+option|which\s+option|would\s+you\s+like|please\s+let\s+me\s+know)\b",
+            text, re.I,
+        ))
+
+    @staticmethod
+    def _extract_muse_options(text: str) -> list[str]:
+        """从 Muse 的回复里提取编号选项或确认项，方便用户在画布里直接点选。"""
+        if not text:
+            return []
+        opts: list[str] = []
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            m = re.match(r"^(?:[1-9][.、)）]|[A-D][.、)）]|(?:方案|选项)\s*[1-9A-D][：:\s-])\s*(.+)$", line, re.I)
+            if m:
+                item = re.sub(r"\s+", " ", m.group(0)).strip()
+                if 2 <= len(item) <= 120 and item not in opts:
+                    opts.append(item)
+        if not opts and re.search(r"你确认后|确认吗|是否确认|请确认|无需重发提示词|是否继续|confirm", text, re.I):
+            opts = ["确认，按这个规格直接生成", "取消，我来补充修改要求"]
+        return opts[:6]
 
     @staticmethod
     def _media_status_pending(text: str) -> bool:
@@ -2162,7 +2223,11 @@ class MuseEngine:
                 self._debug_dump("no-attachment")
                 raise MuseGenerationError("等待生成超时，未出现新的生成结果")
             if att.get("_text_only"):
-                return {"kind": "text", "reply_text": att.get("reply_text") or ""}
+                return {
+                    "kind": "text",
+                    "reply_text": att.get("reply_text") or "",
+                    "options": att.get("options") or [],
+                }
 
             data = mime = url = None
             selected_src = (att.get("vSrc") if expect == "video" else None) or att.get("src") or ""

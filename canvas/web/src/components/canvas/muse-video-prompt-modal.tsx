@@ -37,8 +37,8 @@ export function MuseVideoPromptModal({
 }: {
     open: boolean;
     onClose: () => void;
-    onCreateVideoNode: (item: { title: string; prompt: string; aspect?: string; seconds?: number }) => void;
-    onCreateVideoChain: (item: { title: string; segments: SplitVideoSegment[]; aspect?: string }) => void;
+    onCreateVideoNode: (item: { title: string; prompt: string; aspect?: string; seconds?: number; needsRef?: boolean }) => void;
+    onCreateVideoChain: (item: { title: string; segments: SplitVideoSegment[]; aspect?: string; needsRef?: boolean; rawPrompt?: string }) => void;
     onInsertTextNode: (item: { title: string; prompt: string }) => void;
 }) {
     const { message } = App.useApp();
@@ -286,6 +286,9 @@ export function MuseVideoPromptModal({
                                                     type="primary"
                                                     icon={<Video className="size-3" />}
                                                     onClick={() => {
+                                                        const needsRef =
+                                                            item.tags.includes("需参考图") ||
+                                                            /基于参考图|使用所附图片|参考图中的|参考图片|人物形象必须严格参考图片/.test(item.prompt);
                                                         const isLong = isLongOrMultiSegmentPrompt(item.prompt, item.imageCount, item.tags);
                                                         if (isLong) {
                                                             const segments = splitLongVideoPrompt(item.prompt, item.imageCount || 30, item.title);
@@ -294,6 +297,8 @@ export function MuseVideoPromptModal({
                                                                     title: item.title,
                                                                     segments,
                                                                     aspect: item.imageSize || undefined,
+                                                                    needsRef,
+                                                                    rawPrompt: item.prompt,
                                                                 });
                                                                 onClose();
                                                                 return;
@@ -304,6 +309,7 @@ export function MuseVideoPromptModal({
                                                             prompt: item.prompt,
                                                             aspect: item.imageSize || undefined,
                                                             seconds: item.imageCount || undefined,
+                                                            needsRef,
                                                         });
                                                         onClose();
                                                     }}

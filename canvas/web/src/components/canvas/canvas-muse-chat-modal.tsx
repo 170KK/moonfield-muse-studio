@@ -96,6 +96,23 @@ export function CanvasMuseChatModal({ node, open, sending, onClose, onSend }: Ca
                                         }`}
                                     >
                                         {msg.text}
+                                        {!isUser && msg.options && msg.options.length > 0 ? (
+                                            <div className="mt-2.5 flex flex-wrap gap-1.5">
+                                                {msg.options.map((opt) => (
+                                                    <Button
+                                                        key={opt}
+                                                        size="small"
+                                                        type="primary"
+                                                        ghost
+                                                        disabled={!hasThread || sending}
+                                                        onClick={() => void handleSubmit(opt)}
+                                                        className="!h-auto !whitespace-normal !rounded-xl !px-2.5 !py-1 !text-left !text-[11px]"
+                                                    >
+                                                        {opt}
+                                                    </Button>
+                                                ))}
+                                            </div>
+                                        ) : null}
                                         {msg.mediaUrl && msg.mediaKind === "video" ? (
                                             <div className="mt-2 space-y-1.5">
                                                 <div className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] text-emerald-300">
@@ -103,6 +120,15 @@ export function CanvasMuseChatModal({ node, open, sending, onClose, onSend }: Ca
                                                     <span>已自动更新为画布最新视频版本</span>
                                                 </div>
                                                 <video src={msg.mediaUrl} controls muted className="max-h-44 w-full rounded-lg bg-black object-contain" />
+                                            </div>
+                                        ) : null}
+                                        {msg.mediaUrl && msg.mediaKind === "image" ? (
+                                            <div className="mt-2 space-y-1.5">
+                                                <div className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] text-emerald-300">
+                                                    <CheckCircle2 className="size-3" />
+                                                    <span>已自动更新为画布最新图片</span>
+                                                </div>
+                                                <img src={msg.mediaUrl} alt="" className="max-h-44 w-full rounded-lg bg-black/40 object-contain" />
                                             </div>
                                         ) : null}
                                     </div>
