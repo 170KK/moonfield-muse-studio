@@ -4581,6 +4581,10 @@ function InfiniteCanvasPage() {
                         setDirectorOpen(true);
                     }}
                     onOpenPromptLibrary={() => setPromptLibraryOpen(true)}
+                    onOpenEcommerceVideo={() => {
+                        setEcommerceEditingNodeId(null);
+                        setEcommerceModalOpen(true);
+                    }}
                     onOpenBatchDownload={() => setBatchDownloadOpen(true)}
                 />
 

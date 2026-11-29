@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { BookOpen, Bot, Clapperboard, Download, Home, Images, Menu, PanelLeftClose, PanelLeftOpen, Plus, Redo2, Trash2, Undo2, Upload } from "lucide-react";
+import { BookOpen, Bot, Clapperboard, Download, Home, Images, Menu, PanelLeftClose, PanelLeftOpen, Plus, Redo2, ShoppingBag, Trash2, Undo2, Upload } from "lucide-react";
 import { Button, Dropdown, Modal, Tooltip } from "antd";
 import { useTranslation } from "react-i18next";
 
@@ -32,6 +32,7 @@ export function CanvasTopBar({
     compactAgentStatus,
     onToggleAgent,
     onOpenDirector,
+    onOpenEcommerceVideo,
     onOpenPromptLibrary,
     onOpenBatchDownload,
 }: {
@@ -57,6 +58,7 @@ export function CanvasTopBar({
     compactAgentStatus: { connected: boolean; enabled: boolean; activity: string };
     onToggleAgent: () => void;
     onOpenDirector?: () => void;
+    onOpenEcommerceVideo?: () => void;
     onOpenPromptLibrary?: () => void;
     onOpenBatchDownload?: () => void;
 }) {
@@ -167,6 +169,17 @@ export function CanvasTopBar({
                             onClick={onOpenDirector}
                         >
                             视频导演
+                        </Button>
+                    ) : null}
+                    {onOpenEcommerceVideo ? (
+                        <Button
+                            type="text"
+                            className="!h-10 !rounded-xl !px-3 !font-medium"
+                            style={{ background: theme.toolbar.panel, color: theme.node.text, boxShadow: "0 10px 30px rgba(28,25,23,.10)" }}
+                            icon={<ShoppingBag className="size-4 text-emerald-500" />}
+                            onClick={onOpenEcommerceVideo}
+                        >
+                            带货视频
                         </Button>
                     ) : null}
                     {onOpenBatchDownload ? (
