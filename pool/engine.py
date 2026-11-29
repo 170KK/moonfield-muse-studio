@@ -1076,6 +1076,8 @@ class MuseEngine:
     _ATT_JS = (
         "(function(){"
         "var list = []; var seen = new Set();"
+        "var userBubbles = document.querySelectorAll('[class*=chat-user-bubble], [class*=\"group/msg\"]');"
+        "var lastUser = userBubbles.length ? userBubbles[userBubbles.length - 1] : null;"
         "function addEl(el, tid){"
         "  if(!el || seen.has(el)) return;"
         "  seen.add(el);"
@@ -1085,12 +1087,14 @@ class MuseEngine:
         "  var isVid = (tid || '').includes('video') || !!v;"
         "  var primary = isVid ? (v || img) : (img || v);"
         "  var src = primary ? (primary.currentSrc || primary.src || '') : '';"
+        "  var afterLastUser = !lastUser || !!(lastUser.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);"
         "  if(src && !seen.has(src)){"
         "    seen.add(src);"
         "    list.push({"
         "      tid: tid || el.getAttribute('data-testid') || (isVid ? 'video' : 'image'),"
         "      hasVideo: !!v,"
         "      hasImg: !!img,"
+        "      afterLastUser: afterLastUser,"
         "      src: src,"
         "      vSrc: v ? (v.currentSrc || v.src || '') : '',"
         "      iSrc: img ? (img.currentSrc || img.src || '') : '',"
@@ -1290,7 +1294,7 @@ class MuseEngine:
     def _wait_attachment(self, baseline_src: str, timeout: int, expect: str,
                          on_progress=None, base_agent_cnt: int = 0,
                          base_att_cnt: int = 0, stop_event=None, baseline_sources=None,
-                         allow_text_only: bool = False) -> dict | None:
+                         allow_text_only: bool = False, is_followup: bool = False) -> dict | None:
         baseline_sources = set(baseline_sources or ()) | {baseline_src}
         deadline = time.time() + timeout
         t_start = time.time()
@@ -1311,6 +1315,8 @@ class MuseEngine:
             # 严格按期望类型挑选附件，绝不接受跨模态兜底（如将视频请求降级为图片封面）
             matching_atts = []
             for a in atts:
+                if is_followup and not a.get("afterLastUser"):
+                    continue
                 tid = (a.get("tid") or "").lower()
                 has_video = bool(a.get("hasVideo"))
                 src = a.get("src") or ""
@@ -1361,12 +1367,17 @@ class MuseEngine:
                 st_raw = self.page.js("""(function(){
                     var bs=[].slice.call(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
                         .filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});
-                    var lastTxt = bs.length ? (bs[bs.length-1].innerText||'').trim() : '';
+                    var lastBubble = bs.length ? bs[bs.length-1] : null;
+                    var lastTxt = lastBubble ? (lastBubble.innerText||'').trim() : '';
+                    var domOpts = lastBubble ? [].slice.call(lastBubble.querySelectorAll('button'))
+                        .map(function(btn){return (btn.innerText||'').trim();})
+                        .filter(function(t){return t.length>=2 && t.length<=80 && !/^(copy|复制|重试|retry|like|dislike|share|下载|download)$/i.test(t);})
+                        : [];
                     var hasStop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
                         || document.querySelector('button[aria-label*="Stop" i]')
                         || document.querySelector('button[aria-label*="停止"]'));
                     var tail = document.body ? (document.body.innerText||'').slice(-1200) : '';
-                    return JSON.stringify({cnt: bs.length, txt: lastTxt, stop: hasStop, tail: tail,
+                    return JSON.stringify({cnt: bs.length, txt: lastTxt, opts: domOpts, stop: hasStop, tail: tail,
                         path: location.pathname || '', href: location.href || ''});
                 })()""")
                 st = json.loads(st_raw) if st_raw else {}
@@ -1375,6 +1386,7 @@ class MuseEngine:
             tail = st.get("tail") or ""
             cur_cnt = int(st.get("cnt") or 0)
             cur_txt = st.get("txt") or ""
+            dom_opts = [str(x).strip() for x in (st.get("opts") or []) if str(x).strip()]
             has_stop = bool(st.get("stop"))
             path = st.get("path") or ""
             seen_stop = seen_stop or has_stop
@@ -1435,7 +1447,8 @@ class MuseEngine:
             else:
                 refusal_last, refusal_stable = "", 0
 
-            if cur_cnt > base_agent_cnt and cur_txt and not has_stop and len(atts) <= base_att_cnt:
+            has_new_att = (len(matching_atts) > 0) if is_followup else (len(atts) > base_att_cnt)
+            if cur_cnt > base_agent_cnt and cur_txt and not has_stop and not has_new_att:
                 # Media-status text can precede a real attachment; do not fail on it.
                 is_media_report = self._media_status_pending(cur_txt)
                 if not is_media_report:
@@ -1443,20 +1456,22 @@ class MuseEngine:
                         txt_stable += 1
                     else:
                         last_txt, txt_stable = cur_txt, 0
-                    is_question = self._is_muse_question_or_options(cur_txt)
-                    stable_limit = 8 if (allow_text_only or is_question) else (90 if expect == "video" else 45)
-                    min_elapsed = 6.0 if (allow_text_only or is_question) else 20.0
+                    is_question = bool(dom_opts) or self._is_muse_question_or_options(cur_txt)
+                    stable_limit = 5 if dom_opts else (8 if (allow_text_only or is_question) else (90 if expect == "video" else 45))
+                    min_elapsed = 4.0 if dom_opts else (6.0 if (allow_text_only or is_question) else 20.0)
                     if txt_stable >= stable_limit and elapsed > min_elapsed:
+                        merged_opts = dom_opts or self._extract_muse_options(cur_txt)
                         if allow_text_only:
-                            return {"_text_only": True, "reply_text": cur_txt, "options": self._extract_muse_options(cur_txt)}
+                            return {"_text_only": True, "reply_text": cur_txt, "options": merged_opts}
                         meta = self._capture_thread_meta()
                         full_reply = meta.get("reply_text") or cur_txt
+                        final_opts = meta.get("options") or merged_opts or self._extract_muse_options(full_reply)
                         if meta.get("thread_url"):
                             raise MuseNeedInputError(
                                 full_reply,
                                 thread_url=meta["thread_url"],
                                 reply_text=full_reply,
-                                options=self._extract_muse_options(full_reply),
+                                options=final_opts,
                             )
                         clean = self._clean_model_text(cur_txt)
                         raise MuseGenerationError(
@@ -2139,11 +2154,18 @@ class MuseEngine:
     def _capture_thread_meta(self) -> dict:
         try:
             raw = self.page.js("""(function(){
-                var bs = document.querySelectorAll('[data-testid="hatch-message-bubble-agent"]');
-                var lastTxt = bs.length ? (bs[bs.length-1].innerText || '').trim() : '';
+                var bs = [].slice.call(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
+                    .filter(function(b){ return /hatch-agent-bubble-bg/.test(b.className || ''); });
+                var lastBubble = bs.length ? bs[bs.length - 1] : null;
+                var lastTxt = lastBubble ? (lastBubble.innerText || '').trim() : '';
+                var domOpts = lastBubble ? [].slice.call(lastBubble.querySelectorAll('button'))
+                    .map(function(btn){ return (btn.innerText || '').trim(); })
+                    .filter(function(t){ return t.length >= 2 && t.length <= 80 && !/^(copy|复制|重试|retry|like|dislike|share|下载|download)$/i.test(t); })
+                    : [];
                 return JSON.stringify({
                     thread_url: location.href || '',
-                    reply_text: lastTxt
+                    reply_text: lastTxt,
+                    options: domOpts
                 });
             })()""")
             data = json.loads(raw) if raw else {}
@@ -2153,9 +2175,10 @@ class MuseEngine:
             return {
                 "thread_url": url,
                 "reply_text": str(data.get("reply_text") or "").strip(),
+                "options": [str(x).strip() for x in (data.get("options") or []) if str(x).strip()],
             }
         except Exception:
-            return {"thread_url": "", "reply_text": ""}
+            return {"thread_url": "", "reply_text": "", "options": []}
 
     # ---------------- 主流程 ----------------
     def generate(self, cookies: dict, prompt: str, expect: str = "image",
@@ -2185,7 +2208,8 @@ class MuseEngine:
         try:
             res = self._generate_attached(prompt, expect, deadline, on_progress,
                                           stop_event, (upload or {}).get("hashes") or set(),
-                                          allow_text_only=allow_text_only)
+                                          allow_text_only=allow_text_only,
+                                          is_followup=bool(thread_url))
             meta = self._capture_thread_meta()
             if meta.get("thread_url") and not res.get("thread_url"):
                 res["thread_url"] = meta["thread_url"]
@@ -2198,7 +2222,7 @@ class MuseEngine:
 
     def _generate_attached(self, prompt: str, expect: str, deadline: float,
                            on_progress, stop_event, upload_hashes: set,
-                           allow_text_only: bool = False) -> dict:
+                           allow_text_only: bool = False, is_followup: bool = False) -> dict:
         atts_before = self.attachments()
         baseline_sources = {a.get(k) for a in atts_before for k in ("src", "vSrc", "iSrc") if a.get(k)}
         base = atts_before[-1] if atts_before else {}
@@ -2208,6 +2232,8 @@ class MuseEngine:
             raise MuseGenerationError("任务准备超时，已停止发送")
         if self._send(prompt) not in ("clicked", "enter-sent"):
             raise MuseGenerationError("提示词发送未确认，已停止生成")
+        if is_followup:
+            time.sleep(0.8)
         os.makedirs(self.cfg.media_dir, exist_ok=True)
         # 页面若把刚上传的素材渲染成"结果"，按哈希识别出来并继续等待真正的成品
         while time.monotonic() < deadline:
@@ -2217,7 +2243,7 @@ class MuseEngine:
                 baseline_src, max(0, deadline - time.monotonic()), expect, on_progress=on_progress,
                 base_agent_cnt=base_agent_cnt, base_att_cnt=len(atts_before),
                 stop_event=stop_event, baseline_sources=baseline_sources,
-                allow_text_only=allow_text_only
+                allow_text_only=allow_text_only, is_followup=is_followup
             )
             if not att:
                 self._debug_dump("no-attachment")
