@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent } from "react";
+import { createPortal } from "react-dom";
 import { AlertTriangle, CheckCircle2, Film, FolderOpen, GitBranch, GripHorizontal, LoaderCircle, Music, Play, Plus, RefreshCw, ShoppingBag, Sparkles, Trash2, Upload, Volume2, X } from "lucide-react";
 import { App, Button, Checkbox, Input, InputNumber, Segmented, Select, Slider, Tag, Tooltip } from "antd";
 import { nanoid } from "nanoid";
@@ -117,24 +118,24 @@ export function CanvasEcommerceVideoModal({
     }, [open]);
 
     useEffect(() => {
-        const handlePointerMove = (e: PointerEvent) => {
+        const handleMouseMove = (e: MouseEvent) => {
             const drag = dragRef.current;
             if (!drag) return;
             const vw = window.innerWidth;
             const vh = window.innerHeight;
             setPos({
-                x: Math.max(8, Math.min(vw - 240, drag.origX + (e.clientX - drag.startX))),
-                y: Math.max(8, Math.min(vh - 80, drag.origY + (e.clientY - drag.startY))),
+                x: Math.max(-WINDOW_WIDTH + 200, Math.min(vw - 160, drag.origX + (e.clientX - drag.startX))),
+                y: Math.max(8, Math.min(vh - 64, drag.origY + (e.clientY - drag.startY))),
             });
         };
-        const handlePointerUp = () => {
+        const handleMouseUp = () => {
             dragRef.current = null;
         };
-        window.addEventListener("pointermove", handlePointerMove);
-        window.addEventListener("pointerup", handlePointerUp);
+        window.addEventListener("mousemove", handleMouseMove, true);
+        window.addEventListener("mouseup", handleMouseUp, true);
         return () => {
-            window.removeEventListener("pointermove", handlePointerMove);
-            window.removeEventListener("pointerup", handlePointerUp);
+            window.removeEventListener("mousemove", handleMouseMove, true);
+            window.removeEventListener("mouseup", handleMouseUp, true);
         };
     }, []);
 
@@ -573,15 +574,17 @@ export function CanvasEcommerceVideoModal({
         }
     };
 
-    const handleDragStart = (e: ReactPointerEvent<HTMLDivElement>) => {
-        if ((e.target as HTMLElement)?.closest("button")) return;
+    const handleDragStart = (e: ReactMouseEvent<HTMLDivElement>) => {
+        if (e.button !== 0 || (e.target as HTMLElement)?.closest("button")) return;
+        e.preventDefault();
+        e.stopPropagation();
         const cur = pos || { x: 320, y: 60 };
         dragRef.current = { startX: e.clientX, startY: e.clientY, origX: cur.x, origY: cur.y };
     };
 
     if (!open) return null;
 
-    return (
+    const content = (
         <>
             <div
                 data-canvas-no-zoom
@@ -602,8 +605,8 @@ export function CanvasEcommerceVideoModal({
             >
                 {/* 可自由拖动标题栏（不遮挡左侧资产库，可直接拖资产进来） */}
                 <div
-                    onPointerDown={handleDragStart}
-                    className="flex cursor-move select-none items-center justify-between gap-2 border-b border-white/10 bg-white/[0.03] px-4 py-3"
+                    onMouseDown={handleDragStart}
+                    className="flex cursor-grab select-none items-center justify-between gap-2 border-b border-white/10 bg-white/[0.03] px-4 py-3 active:cursor-grabbing"
                     title="按住拖动窗口位置"
                 >
                     <div className="flex items-center gap-2">
@@ -1205,4 +1208,6 @@ export function CanvasEcommerceVideoModal({
             />
         </>
     );
+
+    return typeof document !== "undefined" ? createPortal(content, document.body) : content;
 }

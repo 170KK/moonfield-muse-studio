@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { createPortal } from "react-dom";
 import { CheckCircle2, GripHorizontal, LoaderCircle, MessageSquare, Send, Sparkles, X } from "lucide-react";
 import { Button, Input, Tag } from "antd";
 
@@ -63,28 +64,30 @@ export function CanvasMuseChatModal({ node, open, sending, onClose, onSend }: Ca
     }, [open, node?.id, history.length, sending]);
 
     useEffect(() => {
-        const handlePointerMove = (e: PointerEvent) => {
+        const handleMouseMove = (e: MouseEvent) => {
             const drag = dragRef.current;
             if (!drag) return;
             const vw = window.innerWidth;
             const vh = window.innerHeight;
-            const nextX = Math.max(8, Math.min(vw - 200, drag.origX + (e.clientX - drag.startX)));
-            const nextY = Math.max(8, Math.min(vh - 80, drag.origY + (e.clientY - drag.startY)));
+            const nextX = Math.max(-PANEL_WIDTH + 180, Math.min(vw - 160, drag.origX + (e.clientX - drag.startX)));
+            const nextY = Math.max(8, Math.min(vh - 64, drag.origY + (e.clientY - drag.startY)));
             setPos({ x: nextX, y: nextY });
         };
-        const handlePointerUp = () => {
+        const handleMouseUp = () => {
             dragRef.current = null;
         };
-        window.addEventListener("pointermove", handlePointerMove);
-        window.addEventListener("pointerup", handlePointerUp);
+        window.addEventListener("mousemove", handleMouseMove, true);
+        window.addEventListener("mouseup", handleMouseUp, true);
         return () => {
-            window.removeEventListener("pointermove", handlePointerMove);
-            window.removeEventListener("pointerup", handlePointerUp);
+            window.removeEventListener("mousemove", handleMouseMove, true);
+            window.removeEventListener("mouseup", handleMouseUp, true);
         };
     }, []);
 
-    const handleDragStart = (e: ReactPointerEvent<HTMLDivElement>) => {
-        if ((e.target as HTMLElement)?.closest("button")) return;
+    const handleDragStart = (e: ReactMouseEvent<HTMLDivElement>) => {
+        if (e.button !== 0 || (e.target as HTMLElement)?.closest("button")) return;
+        e.preventDefault();
+        e.stopPropagation();
         const current = pos || { x: 100, y: 80 };
         dragRef.current = { startX: e.clientX, startY: e.clientY, origX: current.x, origY: current.y };
     };
@@ -104,7 +107,7 @@ export function CanvasMuseChatModal({ node, open, sending, onClose, onSend }: Ca
 
     if (!open || !node) return null;
 
-    return (
+    const content = (
         <div
             data-canvas-no-zoom
             data-muse-chat-window="true"
@@ -123,8 +126,8 @@ export function CanvasMuseChatModal({ node, open, sending, onClose, onSend }: Ca
         >
             {/* 可自由拖拽的标题栏 */}
             <div
-                onPointerDown={handleDragStart}
-                className="flex cursor-move select-none items-center justify-between gap-2 border-b border-white/10 bg-white/[0.03] px-4 py-3"
+                onMouseDown={handleDragStart}
+                className="flex cursor-grab select-none items-center justify-between gap-2 border-b border-white/10 bg-white/[0.03] px-4 py-3 active:cursor-grabbing"
                 title="按住拖动窗口位置"
             >
                 <div className="flex items-center gap-2">
@@ -271,4 +274,6 @@ export function CanvasMuseChatModal({ node, open, sending, onClose, onSend }: Ca
             </div>
         </div>
     );
+
+    return typeof document !== "undefined" ? createPortal(content, document.body) : content;
 }
