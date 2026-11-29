@@ -45,7 +45,7 @@ import { VideoBatchDownloadModal } from "@/components/canvas/video-batch-downloa
 import { MuseVideoPromptModal } from "@/components/canvas/muse-video-prompt-modal";
 import { CanvasMuseChatModal } from "@/components/canvas/canvas-muse-chat-modal";
 import { CanvasEcommerceVideoModal } from "@/components/canvas/canvas-ecommerce-video-modal";
-import type { EcommerceProjectState } from "@/lib/ecommerce-guardrails";
+import { SHOT_ROLE_META, type EcommerceProjectState } from "@/lib/ecommerce-guardrails";
 import { VideoDirectorDrawer } from "@/components/canvas/video-director-drawer";
 import { extractAiPromptForGeneration, type DirectorStructuredWorkflow } from "@/lib/video-director-prompt";
 import { CanvasSidePanel } from "@/components/canvas/canvas-side-panel";
@@ -5285,10 +5285,11 @@ function InfiniteCanvasPage() {
                             const existingNode = shot.canvasNodeId ? nodesRef.current.find((n) => n.id === shot.canvasNodeId) : undefined;
                             const vidId = existingNode ? existingNode.id : `video-ecom-shot-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
                             if (!existingNode) {
+                                const roleLabel = shot.role ? SHOT_ROLE_META[shot.role]?.label : "";
                                 newNodes.push({
                                     id: vidId,
                                     type: CanvasNodeType.Video,
-                                    title: `${projectState.productName || "带货"} · 第${idx + 1}镜`,
+                                    title: `${projectState.productName || "带货"} · 第${idx + 1}镜${roleLabel ? ` [${roleLabel}]` : ""}`,
                                     position: { x: baseX + idx * (videoSpec.width + 110), y: baseY },
                                     width: videoSpec.width,
                                     height: videoSpec.height,

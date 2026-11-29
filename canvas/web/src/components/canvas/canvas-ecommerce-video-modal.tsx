@@ -8,13 +8,15 @@ import {
     auditVoiceover,
     ECOMMERCE_VOICES,
     PRODUCT_IMAGE_TAG_LABELS,
+    SHOT_ROLE_META,
     type EcommerceProductImage,
     type EcommerceProjectState,
     type EcommerceShot,
+    type EcommerceShotRole,
     type ProductImageTag,
 } from "@/lib/ecommerce-guardrails";
 import { AssetPickerModal } from "@/components/canvas/asset-picker-modal";
-import { composeEcommerceFinalVideo, generateEcommerceStoryboard, synthesizeShotVoiceover } from "@/services/api/ecommerce";
+import { analyzeEcommerceProduct, composeEcommerceFinalVideo, generateEcommerceStoryboard, synthesizeShotVoiceover } from "@/services/api/ecommerce";
 import { createVideoGenerationTask, storeGeneratedVideo, waitForVideoGenerationTask } from "@/services/api/video";
 import { resolveImageUrl } from "@/services/image-storage";
 import { useAssetStore } from "@/stores/use-asset-store";
@@ -80,6 +82,7 @@ export function CanvasEcommerceVideoModal({
     const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
     const [dropActive, setDropActive] = useState(false);
     const [assetPickerOpen, setAssetPickerOpen] = useState(false);
+    const [analyzing, setAnalyzing] = useState(false);
     const [planning, setPlanning] = useState(false);
     const [batchGenerating, setBatchGenerating] = useState(false);
     const [synthesizingAudio, setSynthesizingAudio] = useState(false);
@@ -323,30 +326,56 @@ export function CanvasEcommerceVideoModal({
         updateState((prev) => ({ ...prev, bgmUrl: dataUrl, bgmName: file.name }));
     };
 
-    const handleGenerateStoryboard = async () => {
-        if (!state.productName.trim() && state.images.length === 0) {
-            message.warning("请至少填写商品名或添加 1 张商品图");
-            return;
+    const handleAnalyzeProduct = async () => {
+        if (state.images.length === 0) {
+            message.warning("请至少添加 1 张商品图");
+            return null;
         }
+        setAnalyzing(true);
+        try {
+            const analysis = await analyzeEcommerceProduct(config, {
+                productName: state.productName.trim() || state.images[0]?.name || "商品",
+                sellingPoints: state.sellingPoints.trim(),
+                images: state.images,
+            });
+            updateState((prev) => ({ ...prev, productAnalysis: analysis }));
+            message.success("产品分析已完成，已存入项目可随时查看");
+            return analysis;
+        } catch (err) {
+            message.error(err instanceof Error ? err.message : "产品分析失败");
+            return null;
+        } finally {
+            setAnalyzing(false);
+        }
+    };
+
+    const handleGenerateStoryboard = async (forceReanalyze = false) => {
         if (state.images.length === 0) {
             message.warning("请至少添加 1 张商品图");
             return;
+        }
+        let analysis = state.productAnalysis;
+        if (!analysis || forceReanalyze) {
+            const fresh = await handleAnalyzeProduct();
+            if (!fresh) return;
+            analysis = fresh;
         }
         setPlanning(true);
         try {
             const shots = await generateEcommerceStoryboard(config, {
                 productName: state.productName.trim() || state.images[0]?.name || "商品",
                 sellingPoints: state.sellingPoints.trim(),
+                productAnalysis: analysis,
                 targetDuration: state.targetDuration,
                 aspectRatio: state.aspectRatio,
                 images: state.images,
             });
-            updateState((prev) => ({ ...prev, shots }));
+            updateState((prev) => ({ ...prev, productAnalysis: analysis, shots }));
             const hitCount = shots.filter((s) => auditVoiceover(s.voiceover, state.sellingPoints).length > 0).length;
             if (hitCount > 0) {
-                message.warning(`分镜表已生成（共 ${shots.length} 镜），护栏自查发现 ${hitCount} 镜口播存在标黄提示，请先核对修改`);
+                message.warning(`分镜表已生成（共 ${shots.length} 镜，有长有短），护栏自查发现 ${hitCount} 镜口播存在标黄提示，请先核对修改`);
             } else {
-                message.success(`分镜表已生成（共 ${shots.length} 镜），可「一键拆成画布节点链」自由连线，或直接在下方逐镜生成`);
+                message.success(`分镜表已生成（共 ${shots.length} 镜），可「一键拆成画布节点链」自由连线`);
             }
         } catch (err) {
             message.error(err instanceof Error ? err.message : "生成分镜表失败");
@@ -757,13 +786,64 @@ export function CanvasEcommerceVideoModal({
 
                         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
                             <span className="text-[11px] text-stone-400">
-                                护栏已启用：禁止编造价格/赠品/销量/认证与广告法敏感词 · 单镜支持最长 10 秒 · 套装图串品提醒
+                                导演流程：先产产品分析 → 按功能位拆有长有短分镜（3~10秒）→ 一键拆画布节点链
                             </span>
-                            <Button type="primary" icon={planning ? <LoaderCircle className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5" />} disabled={planning} onClick={() => void handleGenerateStoryboard()}>
-                                {state.shots.length ? "重新生成分镜表" : "② 让 Muse 写分镜表"}
-                            </Button>
+                            <div className="flex items-center gap-2">
+                                <Button
+                                    size="small"
+                                    icon={analyzing ? <LoaderCircle className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5 text-amber-400" />}
+                                    disabled={analyzing || planning}
+                                    onClick={() => void handleAnalyzeProduct()}
+                                >
+                                    {analyzing ? "正在分析产品..." : state.productAnalysis ? "重新分析产品" : "② 先分析产品"}
+                                </Button>
+                                <Button
+                                    type="primary"
+                                    icon={planning ? <LoaderCircle className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5" />}
+                                    disabled={analyzing || planning}
+                                    onClick={() => void handleGenerateStoryboard(false)}
+                                >
+                                    {planning ? "正在拆解分镜..." : state.shots.length ? "按分析重拆分镜表" : "② 分析并拆解分镜表"}
+                                </Button>
+                            </div>
                         </div>
                     </div>
+
+                    {/* 产品分析卡片（随项目持久化可查） */}
+                    {state.productAnalysis ? (
+                        <div className="rounded-xl border border-amber-500/25 bg-amber-500/[0.06] p-3.5">
+                            <div className="mb-2 flex items-center justify-between">
+                                <span className="text-xs font-semibold text-amber-200">② 产品可视化拍摄分析（已存入项目，分镜严格据此拆解）</span>
+                                <Tag color="gold" className="!m-0 !rounded-full !text-[10px]">
+                                    不套用其他品类动作
+                                </Tag>
+                            </div>
+                            <div className="grid grid-cols-1 gap-2 text-xs md:grid-cols-2">
+                                <div className="rounded-lg border border-white/10 bg-black/25 p-2.5">
+                                    <div className="mb-1 text-[11px] text-stone-400">品类与核心结构</div>
+                                    <div className="text-stone-200">{state.productAnalysis.category}</div>
+                                </div>
+                                <div className="rounded-lg border border-white/10 bg-black/25 p-2.5">
+                                    <div className="mb-1 text-[11px] text-stone-400">谁在什么场景下怎么用</div>
+                                    <div className="text-stone-200">{state.productAnalysis.targetUserAndScenario}</div>
+                                </div>
+                            </div>
+                            {state.productAnalysis.visualEvidenceMap.length > 0 ? (
+                                <div className="mt-2 rounded-lg border border-white/10 bg-black/25 p-2.5 text-xs">
+                                    <div className="mb-1.5 text-[11px] text-stone-400">卖点 → 可拍画面「演」法对照</div>
+                                    <div className="flex flex-col gap-1">
+                                        {state.productAnalysis.visualEvidenceMap.map((ev, i) => (
+                                            <div key={i} className="flex flex-wrap items-baseline gap-1.5 text-stone-200">
+                                                <span className="font-medium text-amber-300">· {ev.sellingPoint}</span>
+                                                <span className="text-stone-500">→</span>
+                                                <span>{ev.visualAction}</span>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            ) : null}
+                        </div>
+                    ) : null}
 
                     {/* STEP 2 & 3 & 4 & 5 */}
                     {state.shots.length > 0 ? (
@@ -860,6 +940,16 @@ export function CanvasEcommerceVideoModal({
                                                     <Tag color="blue" className="!m-0 !font-semibold">
                                                         第 {idx + 1} 镜
                                                     </Tag>
+                                                    <Select
+                                                        size="small"
+                                                        style={{ width: 92 }}
+                                                        value={shot.role || "demo"}
+                                                        onChange={(role: EcommerceShotRole) => updateShot(shot.id, { role })}
+                                                        options={(Object.keys(SHOT_ROLE_META) as EcommerceShotRole[]).map((r) => ({
+                                                            value: r,
+                                                            label: SHOT_ROLE_META[r].label,
+                                                        }))}
+                                                    />
                                                     {shot.canvasNodeId ? (
                                                         <Tag color="cyan" className="!m-0 !rounded-full !text-[10px]">
                                                             已关联画布节点
@@ -956,7 +1046,9 @@ export function CanvasEcommerceVideoModal({
                                                     </div>
                                                     <div>
                                                         <div className="mb-1 flex items-center justify-between text-[11px] text-stone-400">
-                                                            <span>口播文案（同时作为整句字幕烧录）</span>
+                                                            <span>
+                                                                口播文案（一镜只讲一个点 · 建议约 {Math.round((shot.duration || 5) * 4.5)} 字，当前 {shot.voiceover.replace(/\s+/g, "").length} 字）
+                                                            </span>
                                                             {shot.audioDuration ? (
                                                                 <span className="text-emerald-400">
                                                                     实测配音 {shot.audioDuration}s → 画面自动拉齐至 {(shot.audioDuration + 0.3).toFixed(1)}s

@@ -1,4 +1,19 @@
 export type ProductImageTag = "main" | "usage" | "bundle";
+export type EcommerceShotRole = "hook" | "scene" | "demo" | "proof" | "outro";
+
+export const SHOT_ROLE_META: Record<EcommerceShotRole, { label: string; color: string; hint: string }> = {
+    hook: { label: "钩子镜", color: "magenta", hint: "产品最抓眼的一面（全貌特写）" },
+    scene: { label: "场景镜", color: "cyan", hint: "产品在真实使用环境里就位" },
+    demo: { label: "演示镜", color: "blue", hint: "把核心用法完整演一遍" },
+    proof: { label: "证据镜", color: "purple", hint: "把一个卖点拍到看得见" },
+    outro: { label: "收尾镜", color: "green", hint: "全貌、套装或完成状态" },
+};
+
+export type EcommerceProductAnalysis = {
+    category: string;
+    targetUserAndScenario: string;
+    visualEvidenceMap: Array<{ sellingPoint: string; visualAction: string }>;
+};
 
 export type EcommerceProductImage = {
     id: string;
@@ -12,10 +27,11 @@ export type EcommerceProductImage = {
 export type EcommerceShot = {
     id: string;
     index: number;
+    role?: EcommerceShotRole;
     visualPrompt: string;
     voiceover: string;
     refImageId: string;
-    duration: number; // <= 10s
+    duration: number; // 3~10s
     sameSceneAsPrev: boolean;
     status: "idle" | "generating" | "done" | "error";
     error?: string;
@@ -29,6 +45,7 @@ export type EcommerceShot = {
 export type EcommerceProjectState = {
     productName: string;
     sellingPoints: string;
+    productAnalysis?: EcommerceProductAnalysis;
     targetDuration: number;
     aspectRatio: "9:16" | "16:9" | "1:1";
     voice: string;
@@ -62,9 +79,10 @@ const FABRICATION_PATTERNS: Array<{ regex: RegExp; label: string }> = [
     { regex: /(?:权威认证|国家专利|专利认证|质检认证|FDA|SGS|临床验证|医院推荐|医生推荐)/gi, label: "疑似编造认证/背书" },
 ];
 
-// 画面提示词里容易让 Muse 过拟合的冗余风格词
+// 画面提示词里容易让 Muse 过拟合或流于空洞的词
 const STYLE_SPAM_WORDS = [
     "8K", "4K", "大师级", "杰作", "虚幻引擎", "Unreal Engine", "Octane", "赛博朋克", "超现实", "HDR", "电影级渲染",
+    "氛围感", "质感拉满", "高级感", "展示", "呈现",
 ];
 
 export function auditVoiceover(voiceover: string, userSellingPoints: string): VoiceoverWarning[] {
