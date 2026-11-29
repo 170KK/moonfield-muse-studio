@@ -68,8 +68,12 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
     };
 
     const hasReferenceContext = connectedNodes.length > 0 || mentionReferences.length > 0;
-    const hasUpstreamVideo = connectedNodes.some((item) => item.type === CanvasNodeType.Video && Boolean(item.metadata?.content));
-    const canSubmit = Boolean(prompt.trim()) || hasReferenceContext;
+    const upstreamVideoNodes = connectedNodes.filter((item) => item.type === CanvasNodeType.Video);
+    const hasUpstreamVideo = upstreamVideoNodes.length > 0;
+    const hasReadyUpstreamVideo = upstreamVideoNodes.some((item) => Boolean(item.metadata?.content) && item.metadata?.status !== "loading");
+    const continuityMode = node.metadata?.continuityMode || "ref-only";
+    const blockedByUpstreamTail = mode === "video" && hasUpstreamVideo && (continuityMode === "tail-frame" || continuityMode === "both") && !hasReadyUpstreamVideo;
+    const canSubmit = (Boolean(prompt.trim()) || hasReferenceContext) && !blockedByUpstreamTail;
 
     const submit = () => {
         const text = prompt.trim();
@@ -183,6 +187,12 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
                             />
                         </>
                     ) : null}
+                </div>
+            ) : null}
+
+            {blockedByUpstreamTail ? (
+                <div className="mt-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-300">
+                    当前为尾帧续接模式，请先等上游视频节点生成完成后再生成（否则无法抽取尾帧）；或将右侧切换为「纯设定参考」。
                 </div>
             ) : null}
 

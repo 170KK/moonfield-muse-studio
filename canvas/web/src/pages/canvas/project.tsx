@@ -3334,14 +3334,16 @@ function InfiniteCanvasPage() {
                         let videoRefImages = generationContext.referenceImages;
                         const continuityMode = sourceNode?.metadata?.continuityMode || "ref-only";
                         if (continuityMode === "tail-frame" || continuityMode === "both") {
-                            const upstreamVideoId = connectionsRef.current.find((conn) => {
-                                if (conn.toNodeId !== nodeId) return false;
-                                const up = nodesRef.current.find((n) => n.id === conn.fromNodeId);
-                                return up?.type === CanvasNodeType.Video && Boolean(up.metadata?.content);
-                            })?.fromNodeId;
-                            const upstreamVideo = upstreamVideoId ? nodesRef.current.find((n) => n.id === upstreamVideoId) : undefined;
-                            if (upstreamVideo?.metadata?.content) {
-                                const tailBlob = await captureVideoFrame(upstreamVideo.metadata.content, "last", 0);
+                            const upstreamVideoConns = connectionsRef.current
+                                .filter((conn) => conn.toNodeId === nodeId)
+                                .map((conn) => nodesRef.current.find((n) => n.id === conn.fromNodeId))
+                                .filter((up): up is CanvasNodeData => up?.type === CanvasNodeType.Video);
+                            const readyUpstream = upstreamVideoConns.find((up) => Boolean(up.metadata?.content) && up.metadata?.status !== NODE_STATUS_LOADING);
+                            if (upstreamVideoConns.length > 0 && !readyUpstream) {
+                                throw new Error("尾帧续接模式下，请先等上游视频生成完成后再生成（当前无法抽取尾帧）");
+                            }
+                            if (readyUpstream?.metadata?.content) {
+                                const tailBlob = await captureVideoFrame(readyUpstream.metadata.content, "last", 0);
                                 const tailDataUrl = await new Promise<string>((resolve, reject) => {
                                     const reader = new FileReader();
                                     reader.onload = () => resolve(String(reader.result || ""));

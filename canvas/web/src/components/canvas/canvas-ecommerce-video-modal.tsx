@@ -206,6 +206,13 @@ export function CanvasEcommerceVideoModal({ open, canvasNodes, initialSelectedNo
             message.warning(`第 ${shotIndex + 1} 镜缺少参考图`);
             return null;
         }
+        if (shot.sameSceneAsPrev && shotIndex > 0) {
+            const prevShot = list[shotIndex - 1];
+            if (!prevShot?.videoUrl || prevShot.status !== "done") {
+                message.warning(`第 ${shotIndex + 1} 镜已开启「承接上一镜尾帧」，请先等第 ${shotIndex} 镜生成完成后再生成本镜`);
+                return null;
+            }
+        }
         updateShot(shot.id, { status: "generating", error: undefined });
         try {
             const refs: Array<{ id: string; name: string; type: string; dataUrl: string }> = [];
@@ -585,6 +592,8 @@ export function CanvasEcommerceVideoModal({ open, canvasNodes, initialSelectedNo
                             {state.shots.map((shot, idx) => {
                                 const refImg = state.images.find((i) => i.id === shot.refImageId);
                                 const isBundle = refImg?.tag === "bundle";
+                                const prevShotReady = idx === 0 || (state.shots[idx - 1]?.status === "done" && Boolean(state.shots[idx - 1]?.videoUrl));
+                                const blockedByPrevTail = idx > 0 && shot.sameSceneAsPrev && !prevShotReady;
                                 const voWarnings = voiceoverAuditMap.get(shot.id) || [];
                                 const styleWarnings = auditVisualPrompt(shot.visualPrompt);
                                 return (
@@ -641,15 +650,17 @@ export function CanvasEcommerceVideoModal({ open, canvasNodes, initialSelectedNo
                                                 >
                                                     {shot.audioDuration ? `配音 ${shot.audioDuration}s` : "合成配音"}
                                                 </Button>
-                                                <Button
-                                                    size="small"
-                                                    type={shot.status === "done" ? "default" : "primary"}
-                                                    disabled={shot.status === "generating" || batchGenerating}
-                                                    icon={shot.status === "generating" ? <LoaderCircle className="size-3 animate-spin" /> : <RefreshCw className="size-3" />}
-                                                    onClick={() => void generateSingleShot(idx)}
-                                                >
-                                                    {shot.status === "generating" ? "生成中..." : shot.status === "done" ? "重做本镜" : "生成本镜"}
-                                                </Button>
+                                                <Tooltip title={blockedByPrevTail ? `已开启尾帧承接，请先生成第 ${idx} 镜视频后再生成本镜` : ""}>
+                                                    <Button
+                                                        size="small"
+                                                        type={shot.status === "done" ? "default" : "primary"}
+                                                        disabled={shot.status === "generating" || batchGenerating || blockedByPrevTail}
+                                                        icon={shot.status === "generating" ? <LoaderCircle className="size-3 animate-spin" /> : <RefreshCw className="size-3" />}
+                                                        onClick={() => void generateSingleShot(idx)}
+                                                    >
+                                                        {shot.status === "generating" ? "生成中..." : blockedByPrevTail ? "需先出上一镜" : shot.status === "done" ? "重做本镜" : "生成本镜"}
+                                                    </Button>
+                                                </Tooltip>
                                                 <Button
                                                     size="small"
                                                     danger
