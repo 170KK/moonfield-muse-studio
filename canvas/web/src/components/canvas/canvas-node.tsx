@@ -457,9 +457,17 @@ export const CanvasNode = React.memo(function CanvasNode({
             {!referenceSelectionState && !isGroup ? <ConnectionHandleDot side="left" visible={hovered || isSelected || isConnecting} onMouseDown={(event) => onConnectStart(event, data.id, "target")} /> : null}
             {!referenceSelectionState && (definition?.hasSourceHandle ?? true) && data.type !== CanvasNodeType.Config ? <ConnectionHandleDot side="right" visible={hovered || isSelected || isConnecting} onMouseDown={(event) => onConnectStart(event, data.id, "source")} /> : null}
 
-            {/* Counter-scale the panel so its on-screen size stays constant while the canvas zooms. */}
+            {/* Match node width and scale synchronously with the canvas zoom. */}
             {showPanel && !isGroup && renderPanel ? (
-                <div className="absolute left-1/2 top-full z-[70] w-[600px] pt-4" style={{ transform: `translateX(-50%) scale(${1 / scale})`, transformOrigin: "top center" }} data-node-panel={data.id}>
+                <div
+                    className="absolute left-1/2 top-full z-[70] pt-3"
+                    style={{
+                        width: Math.max(data.width, 380),
+                        transform: "translateX(-50%)",
+                        transformOrigin: "top center",
+                    }}
+                    data-node-panel={data.id}
+                >
                     {renderPanel(data)}
                 </div>
             ) : null}

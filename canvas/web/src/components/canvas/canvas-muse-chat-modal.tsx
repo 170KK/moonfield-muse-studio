@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
-import { LoaderCircle, MessageSquare, Send, Sparkles, CheckCircle2 } from "lucide-react";
-import { Button, Input, Modal, Tag } from "antd";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { CheckCircle2, GripHorizontal, LoaderCircle, MessageSquare, Send, Sparkles, X } from "lucide-react";
+import { Button, Input, Tag } from "antd";
 
 import type { CanvasNodeData } from "@/types/canvas";
 
@@ -18,21 +18,76 @@ const QUICK_REPLIES = [
     "人物五官、穿搭和物品道具请严格与参考图保持一致，重新生成",
 ];
 
+const PANEL_WIDTH = 560;
+
 export function CanvasMuseChatModal({ node, open, sending, onClose, onSend }: CanvasMuseChatModalProps) {
     const [input, setInput] = useState("");
     const [errorText, setErrorText] = useState("");
+    const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
     const listRef = useRef<HTMLDivElement>(null);
+    const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
 
     const history = node?.metadata?.museChatHistory || [];
     const threadUrl = node?.metadata?.museThreadUrl || "";
     const hasThread = Boolean(threadUrl);
 
+    // 首次打开定位到右侧舒适位置，之后保留用户拖拽过的位置
+    useEffect(() => {
+        if (!open) return;
+        setPos((prev) => {
+            if (prev) return prev;
+            const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+            const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+            return {
+                x: Math.max(24, vw - PANEL_WIDTH - 48),
+                y: Math.max(48, Math.round((vh - 580) / 2)),
+            };
+        });
+    }, [open]);
+
+    // 每次打开、切换节点或有新消息时，强制滚动到最新消息（底部）
     useEffect(() => {
         if (!open) return;
         setErrorText("");
-        const el = listRef.current;
-        if (el) el.scrollTop = el.scrollHeight;
-    }, [open, history.length, sending]);
+        const scrollToBottom = () => {
+            const el = listRef.current;
+            if (el) el.scrollTop = el.scrollHeight;
+        };
+        scrollToBottom();
+        const raf = requestAnimationFrame(scrollToBottom);
+        const timer = setTimeout(scrollToBottom, 80);
+        return () => {
+            cancelAnimationFrame(raf);
+            clearTimeout(timer);
+        };
+    }, [open, node?.id, history.length, sending]);
+
+    useEffect(() => {
+        const handlePointerMove = (e: PointerEvent) => {
+            const drag = dragRef.current;
+            if (!drag) return;
+            const vw = window.innerWidth;
+            const vh = window.innerHeight;
+            const nextX = Math.max(8, Math.min(vw - 200, drag.origX + (e.clientX - drag.startX)));
+            const nextY = Math.max(8, Math.min(vh - 80, drag.origY + (e.clientY - drag.startY)));
+            setPos({ x: nextX, y: nextY });
+        };
+        const handlePointerUp = () => {
+            dragRef.current = null;
+        };
+        window.addEventListener("pointermove", handlePointerMove);
+        window.addEventListener("pointerup", handlePointerUp);
+        return () => {
+            window.removeEventListener("pointermove", handlePointerMove);
+            window.removeEventListener("pointerup", handlePointerUp);
+        };
+    }, []);
+
+    const handleDragStart = (e: ReactPointerEvent<HTMLDivElement>) => {
+        if ((e.target as HTMLElement)?.closest("button")) return;
+        const current = pos || { x: 100, y: 80 };
+        dragRef.current = { startX: e.clientX, startY: e.clientY, origX: current.x, origY: current.y };
+    };
 
     const handleSubmit = async (textOverride?: string) => {
         if (!node || sending) return;
@@ -47,18 +102,35 @@ export function CanvasMuseChatModal({ node, open, sending, onClose, onSend }: Ca
         }
     };
 
+    if (!open || !node) return null;
+
     return (
-        <Modal
-            open={open && Boolean(node)}
-            onCancel={onClose}
-            footer={null}
-            width={640}
-            centered
-            destroyOnHidden={false}
-            title={
+        <div
+            data-canvas-no-zoom
+            data-muse-chat-window="true"
+            style={{
+                position: "fixed",
+                left: pos?.x ?? 100,
+                top: pos?.y ?? 80,
+                width: PANEL_WIDTH,
+                maxWidth: "calc(100vw - 24px)",
+                zIndex: 1100,
+            }}
+            className="flex flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#1b1917]/95 text-stone-100 shadow-2xl backdrop-blur-md"
+            onMouseDown={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            onWheelCapture={(e) => e.stopPropagation()}
+        >
+            {/* 可自由拖拽的标题栏 */}
+            <div
+                onPointerDown={handleDragStart}
+                className="flex cursor-move select-none items-center justify-between gap-2 border-b border-white/10 bg-white/[0.03] px-4 py-3"
+                title="按住拖动窗口位置"
+            >
                 <div className="flex items-center gap-2">
+                    <GripHorizontal className="size-4 text-stone-500" />
                     <MessageSquare className="size-4 text-sky-400" />
-                    <span>和 Muse 对话改稿</span>
+                    <span className="text-sm font-semibold">和 Muse 对话改稿</span>
                     {hasThread ? (
                         <Tag color="success" className="!m-0 !rounded-full !text-[11px]">
                             已连接原 Muse 线程
@@ -69,21 +141,29 @@ export function CanvasMuseChatModal({ node, open, sending, onClose, onSend }: Ca
                         </Tag>
                     )}
                 </div>
-            }
-        >
-            <div data-canvas-no-zoom className="flex flex-col gap-3 pt-1" onWheelCapture={(e) => e.stopPropagation()}>
+                <button
+                    type="button"
+                    onClick={onClose}
+                    className="flex size-7 cursor-pointer items-center justify-center rounded-lg text-stone-400 transition hover:bg-white/10 hover:text-white"
+                    aria-label="关闭"
+                >
+                    <X className="size-4" />
+                </button>
+            </div>
+
+            <div className="flex flex-col gap-3 p-4">
                 {!hasThread ? (
                     <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs leading-5 text-amber-200">
                         当前节点还没有关联 Muse 对话线程（可能是旧版本生成或非 Muse 号池生成）。请先用当前版本重新生成一次，生成完成后就会自动绑定 Muse 原线程，之后即可直接在这里对话改稿、自动回填画布。
                     </div>
                 ) : null}
 
-                <div ref={listRef} className="thin-scrollbar flex max-h-[380px] min-h-[220px] flex-col gap-3 overflow-y-auto rounded-xl border border-white/10 bg-black/20 p-3">
+                <div ref={listRef} className="thin-scrollbar flex max-h-[380px] min-h-[220px] flex-col gap-3 overflow-y-auto rounded-xl border border-white/10 bg-black/25 p-3">
                     {history.length === 0 ? (
                         <div className="flex flex-1 flex-col items-center justify-center gap-1.5 py-10 text-center text-xs text-stone-400">
                             <Sparkles className="size-5 opacity-60" />
                             <div>直接告诉 Muse 哪里不满意（例如产品变形、动作不对、人物走样）</div>
-                            <div className="opacity-75">Muse 会在原对话线程里分析并重做，新视频会自动更新到当前画布卡片</div>
+                            <div className="opacity-75">Muse 会在原对话线程里分析并重做，新视频会自动叠加到当前画布卡片</div>
                         </div>
                     ) : (
                         history.map((msg) => {
@@ -117,7 +197,7 @@ export function CanvasMuseChatModal({ node, open, sending, onClose, onSend }: Ca
                                             <div className="mt-2 space-y-1.5">
                                                 <div className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] text-emerald-300">
                                                     <CheckCircle2 className="size-3" />
-                                                    <span>已自动更新为画布最新视频版本</span>
+                                                    <span>已自动叠加为画布新视频版本</span>
                                                 </div>
                                                 <video src={msg.mediaUrl} controls muted className="max-h-44 w-full rounded-lg bg-black object-contain" />
                                             </div>
@@ -126,7 +206,7 @@ export function CanvasMuseChatModal({ node, open, sending, onClose, onSend }: Ca
                                             <div className="mt-2 space-y-1.5">
                                                 <div className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] text-emerald-300">
                                                     <CheckCircle2 className="size-3" />
-                                                    <span>已自动更新为画布最新图片</span>
+                                                    <span>已自动叠加为画布新图片</span>
                                                 </div>
                                                 <img src={msg.mediaUrl} alt="" className="max-h-44 w-full rounded-lg bg-black/40 object-contain" />
                                             </div>
@@ -139,7 +219,7 @@ export function CanvasMuseChatModal({ node, open, sending, onClose, onSend }: Ca
                     {sending ? (
                         <div className="flex items-center gap-2 self-start rounded-2xl border border-white/10 bg-white/5 px-3.5 py-2 text-xs text-stone-300">
                             <LoaderCircle className="size-3.5 animate-spin text-sky-400" />
-                            <span>Muse 正在原线程思考/重做中，生成完成后会自动更新到画布（视频通常需 1~2 分钟）...</span>
+                            <span>Muse 正在原线程思考/重做中，生成完成后会自动叠加到画布（视频通常需 1~2 分钟）...</span>
                         </div>
                     ) : null}
                 </div>
@@ -189,6 +269,6 @@ export function CanvasMuseChatModal({ node, open, sending, onClose, onSend }: Ca
                     </Button>
                 </div>
             </div>
-        </Modal>
+        </div>
     );
 }

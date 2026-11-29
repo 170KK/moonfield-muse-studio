@@ -1253,7 +1253,7 @@ function InfiniteCanvasPage() {
         if (!expandedBatchNodeIds.size) return;
         const handleOutsidePointerDown = (event: PointerEvent) => {
             const target = event.target instanceof Element ? event.target : null;
-            if (target?.closest("[data-batch-root='true']") || target?.closest(".ant-modal-wrap")) return;
+            if (target?.closest("[data-batch-root='true']") || target?.closest(".ant-modal-wrap") || target?.closest("[data-muse-chat-window='true']")) return;
             setExpandedBatchNodeIds(new Set());
         };
         window.addEventListener("pointerdown", handleOutsidePointerDown, true);
