@@ -3729,10 +3729,28 @@ function InfiniteCanvasPage() {
                     videos: generationContext.referenceVideos,
                     audios: generationContext.referenceAudios,
                 });
-                const video = await storeGeneratedVideo(await waitForVideoGenerationTask(generationConfig, task, { signal: controller.signal }));
+                const rawResult = await waitForVideoGenerationTask(generationConfig, task, { signal: controller.signal });
+                const video = await storeGeneratedVideo(rawResult);
                 setNodes((prev) =>
                     prev.map((item) => {
                         if (item.id !== nodeId) return item;
+                        const now = new Date().toISOString();
+                        const prevHistory = item.metadata?.museChatHistory || [];
+                        const nextHistory =
+                            rawResult.museThreadUrl || rawResult.museReplyText
+                                ? [
+                                      ...prevHistory,
+                                      { id: nanoid(), role: "user" as const, text: prompt || "重新生成视频", createdAt: now },
+                                      {
+                                          id: nanoid(),
+                                          role: "muse" as const,
+                                          text: rawResult.museReplyText || "视频已生成，如有不满意的地方可以直接在这里告诉我哪里需要修改。",
+                                          mediaUrl: video.url,
+                                          mediaKind: "video" as const,
+                                          createdAt: now,
+                                      },
+                                  ]
+                                : prevHistory;
                         const videos = (item.metadata?.videos || []).map((v) =>
                             v.id === newSlotId
                                 ? {
@@ -3757,11 +3775,47 @@ function InfiniteCanvasPage() {
                                 model: generationConfig.model,
                                 videos,
                                 primaryVideoId: shouldPromote ? newSlotId : item.metadata?.primaryVideoId || videos[0]?.id,
+                                ...(rawResult.museThreadUrl ? { museThreadUrl: rawResult.museThreadUrl } : {}),
+                                ...(rawResult.museAccountId ? { museAccountId: rawResult.museAccountId } : {}),
+                                ...(rawResult.museReplyText ? { museReplyText: rawResult.museReplyText } : {}),
+                                ...(nextHistory.length ? { museChatHistory: nextHistory } : {}),
                             },
                         };
                     }),
                 );
             } catch (error) {
+                if (isMuseNeedInputError(error)) {
+                    const now = new Date().toISOString();
+                    setNodes((prev) =>
+                        prev.map((item) =>
+                            item.id === nodeId
+                                ? {
+                                      ...item,
+                                      metadata: {
+                                          ...item.metadata,
+                                          videos: (item.metadata?.videos || []).filter((v) => v.id !== newSlotId),
+                                          museThreadUrl: error.threadUrl || item.metadata?.museThreadUrl,
+                                          museAccountId: error.accountId || item.metadata?.museAccountId,
+                                          museReplyText: error.replyText,
+                                          museChatHistory: [
+                                              ...(item.metadata?.museChatHistory || []),
+                                              {
+                                                  id: nanoid(),
+                                                  role: "muse" as const,
+                                                  text: error.replyText,
+                                                  ...(error.options?.length ? { options: error.options } : {}),
+                                                  createdAt: now,
+                                              },
+                                          ],
+                                      },
+                                  }
+                                : item,
+                        ),
+                    );
+                    setMuseChatNodeId(nodeId);
+                    message.info("Muse 返回了选项/确认提示，请在弹窗中选择后继续生成");
+                    return;
+                }
                 if (!isGenerationCanceled(error)) {
                     const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.generationFailed");
                     message.error(errorDetails);
