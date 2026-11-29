@@ -45,6 +45,7 @@ import { VideoBatchDownloadModal } from "@/components/canvas/video-batch-downloa
 import { MuseVideoPromptModal } from "@/components/canvas/muse-video-prompt-modal";
 import { CanvasMuseChatModal } from "@/components/canvas/canvas-muse-chat-modal";
 import { CanvasEcommerceVideoModal } from "@/components/canvas/canvas-ecommerce-video-modal";
+import type { EcommerceProjectState } from "@/lib/ecommerce-guardrails";
 import { VideoDirectorDrawer } from "@/components/canvas/video-director-drawer";
 import { extractAiPromptForGeneration, type DirectorStructuredWorkflow } from "@/lib/video-director-prompt";
 import { CanvasSidePanel } from "@/components/canvas/canvas-side-panel";
@@ -262,6 +263,7 @@ function InfiniteCanvasPage() {
     const [museChatSending, setMuseChatSending] = useState(false);
     const [ecommerceModalOpen, setEcommerceModalOpen] = useState(false);
     const [ecommerceEditingNodeId, setEcommerceEditingNodeId] = useState<string | null>(null);
+    const [ecommerceDraftProject, setEcommerceDraftProject] = useState<EcommerceProjectState | null>(null);
     const [assetPickerTargetNodeId, setAssetPickerTargetNodeId] = useState<string | null>(null);
     const [directorOpen, setDirectorOpen] = useState(false);
     const [promptLibraryOpen, setPromptLibraryOpen] = useState(false);
@@ -5217,9 +5219,97 @@ function InfiniteCanvasPage() {
                     canvasNodes={nodes}
                     initialSelectedNodeIds={Array.from(selectedNodeIds)}
                     editingNode={ecommerceEditingNodeId ? nodes.find((n) => n.id === ecommerceEditingNodeId) || null : null}
+                    draftProject={ecommerceDraftProject}
+                    onDraftChange={setEcommerceDraftProject}
                     onClose={() => {
                         setEcommerceModalOpen(false);
                         setEcommerceEditingNodeId(null);
+                    }}
+                    onDeployToCanvas={(projectState) => {
+                        const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
+                        const videoSpec = nodeSizeFromRatio(projectState.aspectRatio || "9:16", NODE_DEFAULT_SIZE[CanvasNodeType.Video].width, NODE_DEFAULT_SIZE[CanvasNodeType.Video].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
+                        const imgSpec = nodeSizeFromRatio(projectState.aspectRatio || "9:16", NODE_DEFAULT_SIZE[CanvasNodeType.Image].width, NODE_DEFAULT_SIZE[CanvasNodeType.Image].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Image];
+                        const baseX = center.x - videoSpec.width;
+                        const baseY = center.y - videoSpec.height / 2;
+
+                        const newNodes: CanvasNodeData[] = [];
+                        const newConns: CanvasConnection[] = [];
+                        const imageNodeIdByRefId = new Map<string, string>();
+                        let createdImgIdx = 0;
+
+                        const updatedImages = projectState.images.map((img) => {
+                            if (img.sourceNodeId && nodesRef.current.some((n) => n.id === img.sourceNodeId)) {
+                                imageNodeIdByRefId.set(img.id, img.sourceNodeId);
+                                return img;
+                            }
+                            const refNodeId = `image-ecom-${Date.now()}-${createdImgIdx}-${Math.random().toString(36).slice(2, 6)}`;
+                            newNodes.push({
+                                id: refNodeId,
+                                type: CanvasNodeType.Image,
+                                title: `${img.name || `商品图 ${createdImgIdx + 1}`}`,
+                                position: { x: baseX - imgSpec.width - 110, y: baseY + createdImgIdx * (imgSpec.height + 40) },
+                                width: imgSpec.width,
+                                height: imgSpec.height,
+                                metadata: {
+                                    status: NODE_STATUS_SUCCESS,
+                                    content: img.dataUrl,
+                                    storageKey: img.storageKey,
+                                    size: projectState.aspectRatio,
+                                },
+                            });
+                            imageNodeIdByRefId.set(img.id, refNodeId);
+                            createdImgIdx += 1;
+                            return { ...img, sourceNodeId: refNodeId };
+                        });
+
+                        let prevVideoNodeId = "";
+                        const updatedShots = projectState.shots.map((shot, idx) => {
+                            const existingNode = shot.canvasNodeId ? nodesRef.current.find((n) => n.id === shot.canvasNodeId) : undefined;
+                            const vidId = existingNode ? existingNode.id : `video-ecom-shot-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+                            if (!existingNode) {
+                                newNodes.push({
+                                    id: vidId,
+                                    type: CanvasNodeType.Video,
+                                    title: `${projectState.productName || "带货"} · 第${idx + 1}镜`,
+                                    position: { x: baseX + idx * (videoSpec.width + 110), y: baseY },
+                                    width: videoSpec.width,
+                                    height: videoSpec.height,
+                                    metadata: {
+                                        prompt: shot.visualPrompt,
+                                        status: shot.videoUrl ? NODE_STATUS_SUCCESS : NODE_STATUS_IDLE,
+                                        ...(shot.videoUrl ? { content: shot.videoUrl, storageKey: shot.videoStorageKey } : {}),
+                                        model: effectiveConfig.videoModel || "muse-video",
+                                        size: projectState.aspectRatio,
+                                        seconds: String(Math.min(10, Math.max(3, shot.duration || 6))),
+                                        vquality: effectiveConfig.vquality || "720p",
+                                        fps: effectiveConfig.videoFps || "30",
+                                        generateAudio: "off",
+                                        watermark: effectiveConfig.videoWatermark || "off",
+                                        videoMode: "strict",
+                                        continuityMode: idx > 0 && shot.sameSceneAsPrev ? "both" : "ref-only",
+                                        remark: `第${idx + 1}镜（${shot.duration}s）｜口播：${shot.voiceover.slice(0, 28)}`,
+                                    },
+                                });
+                                const refNodeId = imageNodeIdByRefId.get(shot.refImageId);
+                                if (refNodeId) {
+                                    newConns.push({ id: nanoid(), fromNodeId: refNodeId, toNodeId: vidId });
+                                }
+                                if (idx > 0 && shot.sameSceneAsPrev && prevVideoNodeId) {
+                                    newConns.push({ id: nanoid(), fromNodeId: prevVideoNodeId, toNodeId: vidId });
+                                }
+                            }
+                            prevVideoNodeId = vidId;
+                            return { ...shot, canvasNodeId: vidId };
+                        });
+
+                        if (newNodes.length) setNodes((prev) => [...prev, ...newNodes]);
+                        if (newConns.length) setConnections((prev) => [...prev, ...newConns]);
+                        const firstVidId = updatedShots[0]?.canvasNodeId;
+                        if (firstVidId) {
+                            setSelectedNodeIds(new Set([firstVidId]));
+                            setDialogNodeId(firstVidId);
+                        }
+                        return { ...projectState, images: updatedImages, shots: updatedShots };
                     }}
                     onComplete={async ({ title, videoUrl, videoBlob, aspectRatio, projectState, editingNodeId }) => {
                         const stored = await storeGeneratedVideo({ blob: videoBlob, url: videoUrl, mimeType: "video/mp4" });

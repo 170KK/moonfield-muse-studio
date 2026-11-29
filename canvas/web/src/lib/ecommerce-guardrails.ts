@@ -15,10 +15,11 @@ export type EcommerceShot = {
     visualPrompt: string;
     voiceover: string;
     refImageId: string;
-    duration: number; // <= 8s
+    duration: number; // <= 10s
     sameSceneAsPrev: boolean;
     status: "idle" | "generating" | "done" | "error";
     error?: string;
+    canvasNodeId?: string;
     videoUrl?: string;
     videoStorageKey?: string;
     audioUrl?: string;
@@ -28,7 +29,7 @@ export type EcommerceShot = {
 export type EcommerceProjectState = {
     productName: string;
     sellingPoints: string;
-    targetDuration: 15 | 30 | 60;
+    targetDuration: number;
     aspectRatio: "9:16" | "16:9" | "1:1";
     voice: string;
     transition: "cut" | "xfade";
