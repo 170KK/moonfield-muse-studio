@@ -1294,7 +1294,8 @@ class MuseEngine:
     def _wait_attachment(self, baseline_src: str, timeout: int, expect: str,
                          on_progress=None, base_agent_cnt: int = 0,
                          base_att_cnt: int = 0, stop_event=None, baseline_sources=None,
-                         allow_text_only: bool = False, is_followup: bool = False) -> dict | None:
+                         allow_text_only: bool = False, is_followup: bool = False,
+                         base_agent_txt: str = "") -> dict | None:
         baseline_sources = set(baseline_sources or ()) | {baseline_src}
         deadline = time.time() + timeout
         t_start = time.time()
@@ -1395,9 +1396,10 @@ class MuseEngine:
                 last_activity = time.time()
                 previous_state = state
 
+            is_new_agent_reply = (cur_cnt > base_agent_cnt or (is_followup and bool(cur_txt) and cur_txt != base_agent_txt)) and (not is_followup or cur_txt != base_agent_txt)
             if on_progress:
                 milestone = 25 if seen_stop else 20
-                if cur_cnt > base_agent_cnt:
+                if is_new_agent_reply:
                     milestone = 40
                 if milestone > progress_sent:
                     try:
@@ -1406,16 +1408,15 @@ class MuseEngine:
                     except Exception:
                         pass
 
-            # COOL AI 2026-11-08：发出 25 秒后模型毫无回复、输入框里还留着附件 / 文字 = 这条消息没发出去。
-            # 补点一次发送；60 秒仍没发出就报错，交给外层换号重试（以前要干等到总超时 10 分钟）。
-            if elapsed > 25.0 and cur_cnt == base_agent_cnt:
+            # 发出 12 秒后若输入框里还留着文字 / 附件 = 这条消息没发出去，补点一次发送；45 秒仍没发出就报错。
+            if elapsed > (12.0 if is_followup else 25.0) and not is_new_agent_reply:
                 unsent = self._composer_unsent()
                 if unsent and not resent:
                     resent = True
                     log.warning("提示词发出 %.0f 秒后仍在输入框（%s），补点一次发送", elapsed, unsent)
                     self._click_send()
-                elif unsent and elapsed > 60.0:
-                    raise MuseGenerationError("提示词没有发出去（%s 仍在输入框里），终止等待并换号重试" % unsent)
+                elif unsent and elapsed > (45.0 if is_followup else 60.0):
+                    raise MuseGenerationError("提示词没有发出去（%s 仍在输入框里），终止等待并重试" % unsent)
 
             if re.search(r"额度不足|积分不足|out of credits|达到上限|token limit", tail, re.I):
                 raise MuseGenerationError("账号额度不足")
@@ -1448,7 +1449,7 @@ class MuseEngine:
                 refusal_last, refusal_stable = "", 0
 
             has_new_att = (len(matching_atts) > 0) if is_followup else (len(atts) > base_att_cnt)
-            if cur_cnt > base_agent_cnt and cur_txt and not has_stop and not has_new_att:
+            if is_new_agent_reply and cur_txt and not has_stop and not has_new_att:
                 # Media-status text can precede a real attachment; do not fail on it.
                 is_media_report = self._media_status_pending(cur_txt)
                 if not is_media_report:
@@ -2190,14 +2191,19 @@ class MuseEngine:
         deadline = time.monotonic() + timeout
         self.ensure_page(cookies, expires, account_id=account_id, target_url=thread_url)
         if thread_url:
-            # 等待历史对话气泡与附件渲染完毕，避免把已有消息误判成新回复
-            t_wait = time.time() + 3.0
+            # 等待历史对话气泡与附件完全渲染稳定，再记录基线并发送追问
+            t_wait = time.time() + 10.0
+            prev_cnt, stable_ticks = -1, 0
             while time.time() < t_wait:
                 self._scroll_bottom()
-                if self._agent_count() > 0 or self.attachments():
-                    time.sleep(0.5)
-                    break
-                time.sleep(0.2)
+                cnt = self._agent_count()
+                if cnt > 0 and cnt == prev_cnt:
+                    stable_ticks += 1
+                    if stable_ticks >= 2:
+                        break
+                else:
+                    prev_cnt, stable_ticks = cnt, 0
+                time.sleep(0.5)
         else:
             self.reset_thread(for_chat=False)
         self._scroll_bottom()
@@ -2228,12 +2234,22 @@ class MuseEngine:
         base = atts_before[-1] if atts_before else {}
         baseline_src = base.get("src") or ""
         base_agent_cnt = self._agent_count()
+        base_agent_txt = self._capture_thread_meta().get("reply_text") or "" if is_followup else ""
         if time.monotonic() >= deadline:
             raise MuseGenerationError("任务准备超时，已停止发送")
         if self._send(prompt) not in ("clicked", "enter-sent"):
             raise MuseGenerationError("提示词发送未确认，已停止生成")
         if is_followup:
-            time.sleep(0.8)
+            # 确认追问消息已真正离开输入框（若仍留在输入框则补点一次发送）
+            t_sent = time.time() + 6.0
+            retried_send = False
+            while time.time() < t_sent:
+                time.sleep(0.5)
+                if not self._composer_unsent():
+                    break
+                if not retried_send and time.time() + 3.0 >= t_sent:
+                    retried_send = True
+                    self._click_send()
         os.makedirs(self.cfg.media_dir, exist_ok=True)
         # 页面若把刚上传的素材渲染成"结果"，按哈希识别出来并继续等待真正的成品
         while time.monotonic() < deadline:
@@ -2243,7 +2259,8 @@ class MuseEngine:
                 baseline_src, max(0, deadline - time.monotonic()), expect, on_progress=on_progress,
                 base_agent_cnt=base_agent_cnt, base_att_cnt=len(atts_before),
                 stop_event=stop_event, baseline_sources=baseline_sources,
-                allow_text_only=allow_text_only, is_followup=is_followup
+                allow_text_only=allow_text_only, is_followup=is_followup,
+                base_agent_txt=base_agent_txt
             )
             if not att:
                 self._debug_dump("no-attachment")
