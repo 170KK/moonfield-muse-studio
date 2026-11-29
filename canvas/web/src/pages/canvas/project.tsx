@@ -404,10 +404,11 @@ function InfiniteCanvasPage() {
                 });
                 if (result.kind === "video" && (result.blob || result.url)) {
                     const stored = await storeGeneratedVideo({ blob: result.blob, url: result.url, mimeType: result.mimeType });
+                    const newSlotId = nanoid();
                     const museMsg = {
                         id: nanoid(),
                         role: "muse" as const,
-                        text: result.replyText || "已按你的要求重新生成视频，并自动更新到画布节点。",
+                        text: result.replyText || "已按你的要求重新生成视频，并叠加保留在画布节点下。",
                         mediaUrl: stored.url,
                         mediaKind: "video" as const,
                         createdAt: new Date().toISOString(),
@@ -415,24 +416,71 @@ function InfiniteCanvasPage() {
                     setNodes((prev) =>
                         prev.map((item) => {
                             if (item.id !== nodeId) return item;
-                            return applyGeneratedVideo(item, stored, {
-                                prompt: item.metadata?.prompt,
-                                model: generationConfig.model,
-                                museThreadUrl: result.threadUrl || threadUrl,
-                                museAccountId: result.accountId || item.metadata?.museAccountId,
-                                museReplyText: result.replyText || item.metadata?.museReplyText,
-                                museChatHistory: [...(item.metadata?.museChatHistory || []), museMsg],
-                            });
+                            const existingVideos = item.metadata?.videos?.length
+                                ? item.metadata.videos
+                                : item.metadata?.content
+                                  ? [
+                                        {
+                                            id: item.metadata.primaryVideoId || nanoid(),
+                                            status: NODE_STATUS_SUCCESS,
+                                            content: item.metadata.content,
+                                            storageKey: item.metadata.storageKey,
+                                            naturalWidth: item.metadata.naturalWidth || item.width,
+                                            naturalHeight: item.metadata.naturalHeight || item.height,
+                                            bytes: item.metadata.bytes || 0,
+                                            mimeType: item.metadata.mimeType || "video/mp4",
+                                        },
+                                    ]
+                                  : [];
+                            const newVideoEntry = {
+                                id: newSlotId,
+                                status: NODE_STATUS_SUCCESS,
+                                content: stored.url,
+                                storageKey: stored.storageKey,
+                                naturalWidth: stored.width || item.width,
+                                naturalHeight: stored.height || item.height,
+                                bytes: stored.bytes,
+                                mimeType: stored.mimeType || "video/mp4",
+                            };
+                            const videos = [...existingVideos, newVideoEntry];
+                            const shouldPromote = !item.metadata?.content;
+                            if (shouldPromote) {
+                                return applyGeneratedVideo(item, stored, {
+                                    prompt: item.metadata?.prompt,
+                                    model: generationConfig.model,
+                                    videos,
+                                    primaryVideoId: newSlotId,
+                                    museThreadUrl: result.threadUrl || threadUrl,
+                                    museAccountId: result.accountId || item.metadata?.museAccountId,
+                                    museReplyText: result.replyText || item.metadata?.museReplyText,
+                                    museChatHistory: [...(item.metadata?.museChatHistory || []), museMsg],
+                                });
+                            }
+                            return {
+                                ...item,
+                                metadata: {
+                                    ...item.metadata,
+                                    status: NODE_STATUS_SUCCESS,
+                                    errorDetails: undefined,
+                                    videos,
+                                    primaryVideoId: item.metadata?.primaryVideoId || videos[0]?.id,
+                                    museThreadUrl: result.threadUrl || threadUrl,
+                                    museAccountId: result.accountId || item.metadata?.museAccountId,
+                                    museReplyText: result.replyText || item.metadata?.museReplyText,
+                                    museChatHistory: [...(item.metadata?.museChatHistory || []), museMsg],
+                                },
+                            };
                         }),
                     );
-                    message.success("Muse 已生成新版本并自动更新到画布！");
+                    setExpandedBatchNodeIds((current) => new Set(current).add(nodeId));
+                    message.success("Muse 已生成新版本并叠加到画布节点下方！");
                 } else if (result.kind === "image" && result.url) {
                     const stored = await uploadImage(result.url);
                     const imgId = nanoid();
                     const museMsg = {
                         id: nanoid(),
                         role: "muse" as const,
-                        text: result.replyText || "已按你的选择生成图片，并自动更新到画布节点。",
+                        text: result.replyText || "已按你的选择生成图片，并叠加保留在画布节点下。",
                         mediaUrl: stored.url,
                         mediaKind: "image" as const,
                         createdAt: new Date().toISOString(),
@@ -440,7 +488,22 @@ function InfiniteCanvasPage() {
                     setNodes((prev) =>
                         prev.map((item) => {
                             if (item.id !== nodeId) return item;
-                            const prevImages = item.metadata?.images || [];
+                            const existingImages = item.metadata?.images?.length
+                                ? item.metadata.images
+                                : item.metadata?.content
+                                  ? [
+                                        {
+                                            id: item.metadata.primaryImageId || nanoid(),
+                                            status: NODE_STATUS_SUCCESS,
+                                            content: item.metadata.content,
+                                            storageKey: item.metadata.storageKey,
+                                            naturalWidth: item.metadata.naturalWidth || item.width,
+                                            naturalHeight: item.metadata.naturalHeight || item.height,
+                                            bytes: item.metadata.bytes || 0,
+                                            mimeType: item.metadata.mimeType || "image/png",
+                                        },
+                                    ]
+                                  : [];
                             const nextImage = {
                                 id: imgId,
                                 status: NODE_STATUS_SUCCESS,
@@ -451,20 +514,25 @@ function InfiniteCanvasPage() {
                                 naturalWidth: stored.width,
                                 naturalHeight: stored.height,
                             };
+                            const shouldPromote = !item.metadata?.content;
                             return {
                                 ...item,
                                 metadata: {
                                     ...item.metadata,
                                     status: NODE_STATUS_SUCCESS,
                                     errorDetails: undefined,
-                                    content: stored.url,
-                                    storageKey: stored.storageKey,
-                                    bytes: stored.bytes,
-                                    mimeType: stored.mimeType,
-                                    naturalWidth: stored.width,
-                                    naturalHeight: stored.height,
-                                    images: [...prevImages, nextImage],
-                                    primaryImageId: imgId,
+                                    ...(shouldPromote
+                                        ? {
+                                              content: stored.url,
+                                              storageKey: stored.storageKey,
+                                              bytes: stored.bytes,
+                                              mimeType: stored.mimeType,
+                                              naturalWidth: stored.width,
+                                              naturalHeight: stored.height,
+                                          }
+                                        : {}),
+                                    images: [...existingImages, nextImage],
+                                    primaryImageId: shouldPromote ? imgId : item.metadata?.primaryImageId || existingImages[0]?.id,
                                     museThreadUrl: result.threadUrl || threadUrl,
                                     museAccountId: result.accountId || item.metadata?.museAccountId,
                                     museReplyText: result.replyText || item.metadata?.museReplyText,
@@ -473,7 +541,8 @@ function InfiniteCanvasPage() {
                             };
                         }),
                     );
-                    message.success("Muse 已生成新图片并自动更新到画布！");
+                    setExpandedBatchNodeIds((current) => new Set(current).add(nodeId));
+                    message.success("Muse 已生成新图片并叠加到画布节点下方！");
                 } else {
                     const museMsg = {
                         id: nanoid(),
@@ -1184,7 +1253,7 @@ function InfiniteCanvasPage() {
         if (!expandedBatchNodeIds.size) return;
         const handleOutsidePointerDown = (event: PointerEvent) => {
             const target = event.target instanceof Element ? event.target : null;
-            if (target?.closest("[data-batch-root='true']")) return;
+            if (target?.closest("[data-batch-root='true']") || target?.closest(".ant-modal-wrap")) return;
             setExpandedBatchNodeIds(new Set());
         };
         window.addEventListener("pointerdown", handleOutsidePointerDown, true);
@@ -3644,6 +3713,9 @@ function InfiniteCanvasPage() {
                             }
                         }),
                     );
+                    if (firstSuccessId) {
+                        setExpandedBatchNodeIds((current) => new Set(current).add(nodeId));
+                    }
                     if (!firstSuccessId && firstError && !controller.signal.aborted) {
                         message.error(firstError);
                     }
@@ -3783,6 +3855,7 @@ function InfiniteCanvasPage() {
                         };
                     }),
                 );
+                setExpandedBatchNodeIds((current) => new Set(current).add(nodeId));
             } catch (error) {
                 if (isMuseNeedInputError(error)) {
                     const now = new Date().toISOString();
