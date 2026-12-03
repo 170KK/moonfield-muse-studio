@@ -2,7 +2,7 @@
 
 # MoonField Muse Studio (月域 Muse Studio)
 
-**Open-Source All-in-One AI Infinite Canvas Studio · Built-in Multi-Account Muse Pool & Multi-Provider AI Agent**
+**Open-Source All-in-One AI Infinite Canvas Director Studio · Film & E-Commerce Storyboard Workflows · Multimodal Muse Pool & Multi-Provider Agent**
 
 [简体中文](README.md) · [English](README_EN.md)
 
@@ -12,13 +12,29 @@
 
 ## Overview
 
-**MoonField Muse Studio** is an out-of-the-box local AI creative studio combining an **Infinite Canvas node workflow**, a **concurrent Muse account pool** (Text-to-Image, Image-to-Image, Text/Image-to-Video, Text), and a **multi-provider AI Agent**. Even on a brand-new Windows PC with no dev environment installed, beginners can launch everything with a single click.
+**MoonField Muse Studio** is an out-of-the-box local AI film storyboard and e-commerce product video studio combining **Infinite Canvas node orchestration**, **Film Director & E-Commerce Director dual workflows**, a **multimodal Muse account pool** (Text-to-Image, Image-to-Image, Text/Image-to-Video, Vision Chat), and a **multi-provider AI Agent**. Even on a fresh Windows PC with zero dev tools installed, beginners can launch everything in one click.
 
 ### Key Features
-- **Infinite Canvas & AI Director Workflow**: Connect Text, Image, Video, and Audio nodes freely. Includes an **AI Video Director** to turn scripts/interviews into structured 5-column storyboard graphs with `S01 → S02` last-frame chaining, in-place stacked video/image versions (Set Primary / Duplicate / Download), wheel-zoom lightbox, and non-fullscreen modal video playback.
-- **MoonField Account Pool (`N × 5` Parallelism)**: Built-in local pool console with one-click popup login, automatic video-capability probing, and multi-account / multi-tab parallel generation.
-- **Multi-Provider AI Agent (Bring Your Own AI)**: Supports both **Codex (local CLI)** and **any OpenAI-compatible API** (with 1-click presets for OpenAI, DeepSeek, Qwen/DashScope, OpenRouter, and local Ollama). Full canvas tool-calling (`read_canvas`, `create_nodes`, image/video generation, layout) plus one-click **"Add to Chat"** buttons on text, image, and video nodes.
+- **Infinite Canvas & Film Director Workflow**: Freely wire Text, Image, Video, Audio, and draggable `Group` nodes. Includes an **AI Video Director** that decomposes scripts into collision-free grouped node graphs with `S01 → S02` tail-frame continuity, in-place stacked batch versions (Set Primary / Duplicate / Download), wheel-zoom lightbox, and modal playback.
+- **Native Infinite-Canvas E-Commerce Director Drawer (Prompt Control · Product Consistency · Clean Clips)**:
+  - **Multi-Source Import & 1-Click 2×2 Grid Split**: Drag from Asset Library, pick from Canvas, or upload locally. Split 2×2 product collages losslessly into 4 clean real single photos (`Main / Detail / Hand Usage / Bundle`) with zero lossy AI redrawing.
+  - **Multimodal Vision Product Analysis & Global `Visual Bible`**: Inspects real product photos (auto-filling product names even when left blank) and deploys a global Visual Bible text node locking tabletop material, warm lighting, hand appearance, and hard geometric features across all shots.
+  - **5 Narrative Shot Roles & Ad-Law / Anti-Deformation Guardrails**: Plans variable-duration (`3–10s`) shots across `Hook → Scene → Demo → Proof → Outro`, with live warnings for ad-law superlatives, unverified price/gift claims, and deformation triggers (such as in-hand 180° flips).
+  - **Direct Real-Photo Start + Same-Scene Tail-Frame Dual Anchor (`frames_strict`)**: Deploys a clean **3-column direct workflow** by default (`Product Photo + Visual Bible → Video Prompt → Video Chain`, with optional AI keyframe column). Cross-scene cuts automatically bind matching real angle photos, while same-scene continuations extract the upstream video's last frame as `[Image 1]` + original product photo as `[Image 2]` to lock product geometry; manually wiring `Video 1 → Video 2` on canvas also auto-enables tail-frame + reference overlay.
+  - **Shared Muse Thread Consistency & Clean Clip Export**: Sibling shots in a workflow group automatically inherit the same Muse account and `museThreadUrl` to keep color temperature and scene texture consistent, and export clean watermark-free MP4 clips ready for CapCut / Premiere editing.
+- **In-Thread Muse Follow-Up & Live Pool Browser Viewer**: Continue refining generated images/videos inside their original Muse thread, handle interactive option prompts, or open the isolated pool browser window to view live Muse context without affecting your personal browser.
+- **MoonField Multimodal Account Pool**: Built-in local pool console with one-click popup login, native image-attachment vision support in `/v1/responses` & `/v1/chat/completions`, and automatic background shutdown when all Muse Studio browser tabs close.
+- **Multi-Provider AI Agent (Bring Your Own AI)**: Supports both **Codex (local CLI)** and **any OpenAI-compatible API** (1-click presets for OpenAI, DeepSeek, Qwen/DashScope, OpenRouter, and local Ollama) with full canvas tool-calling and **"Add to Chat"** node actions.
 - **Zero-Setup One-Click Bootstrap**: Automatically detects/installs Python & Node.js, creates `.venv`, installs dependencies, detects Chrome/Edge, generates a unique local API key, and auto-opens `http://127.0.0.1:3010` with zero manual key copying.
+
+---
+
+## What's New
+
+- **Infinite-Canvas E-Commerce Director Drawer**: End-to-end product visual analysis, 1-click lossless `2×2` grid splitting, global `Visual Bible` anchor node, 5-role storyboard planning with ad-law & anti-deformation guardrails, and shared-thread clean MP4 clip generation directly on the Infinite Canvas.
+- **Direct Real-Photo + Same-Scene Tail-Frame Dual Anchoring (`frames_strict`)**: Automatically pairs cross-scene cuts with matching real product photos and links same-scene continuations via upstream tail-frame + original product photo dual anchoring to preserve complex product geometry.
+- **Multimodal Vision Chat Endpoints in Pool**: Native reference-image upload and visual understanding across `/v1/responses` and `/v1/chat/completions`.
+- **Collision-Free Grouped Workflows**: Director workflows automatically place nodes into clear canvas space and wrap them inside a single draggable `Group` container.
 
 ---
 
