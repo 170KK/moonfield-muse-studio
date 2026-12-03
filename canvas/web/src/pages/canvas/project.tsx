@@ -1016,9 +1016,32 @@ function InfiniteCanvasPage() {
     );
 
     const handleArrangeLayout = useCallback(() => {
-        setNodes((prev) => autoArrangeCanvasNodes(prev, connectionsRef.current, selectedNodeIdsRef.current));
-        message.success(selectedNodeIdsRef.current.size >= 2 ? "已整理选中节点布局" : "已自动整理画布布局");
-    }, [message, setNodes]);
+        const sel = selectedNodeIdsRef.current;
+        const singleGroup = sel.size === 1 && nodesRef.current.find((n) => sel.has(n.id))?.type === CanvasNodeType.Group;
+        const arranged = autoArrangeCanvasNodes(nodesRef.current, connectionsRef.current, sel);
+        setNodes(arranged);
+        if (!singleGroup && sel.size < 2 && arranged.length > 0) {
+            const b = nodeBounds(arranged);
+            if (Number.isFinite(b.left) && Number.isFinite(b.top)) {
+                const overallBox: CanvasNodeData = {
+                    id: "__arrange_bounds__",
+                    type: CanvasNodeType.Group,
+                    title: "",
+                    position: { x: b.left, y: b.top },
+                    width: Math.max(400, b.right - b.left),
+                    height: Math.max(300, b.bottom - b.top),
+                };
+                setViewport(focusViewportForNode(overallBox, size));
+            }
+        }
+        if (singleGroup) {
+            message.success("已整理当前分组内节点并收紧外框");
+        } else if (sel.size >= 2) {
+            message.success("已按分组与任务整理选中节点");
+        } else {
+            message.success("已按分组与独立任务分区整理画布");
+        }
+    }, [message, setNodes, setViewport, size]);
 
     const handleBuildFullWorkflow = useCallback(
         ({ sourceNodeId, scriptText, workflow, aspectRatio, imageCount = 1 }: { sourceNodeId?: string; scriptText: string; workflow: DirectorStructuredWorkflow; aspectRatio: "16:9" | "9:16"; imageCount?: number }) => {
