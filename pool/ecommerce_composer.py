@@ -172,30 +172,55 @@ def _fmt_ass_time(sec: float) -> str:
     return f"{h}:{m:02d}:{rem:05.2f}"
 
 
-def _wrap_subtitle(text: str, max_chars: int = 13) -> str:
+def _wrap_subtitle(text: str, max_chars: int = 16) -> str:
     clean = re.sub(r"\s+", " ", (text or "").strip())
     if not clean:
         return ""
-    # 按句内标点或固定长度折行，保证 9:16 竖屏整句清晰不溢出
-    lines: list[str] = []
-    cur = ""
-    for ch in clean:
-        cur += ch
-        if len(cur) >= max_chars and ch in "，。！？、；：,.!?; ":
-            lines.append(cur.strip())
-            cur = ""
-        elif len(cur) >= max_chars + 2:
-            lines.append(cur.strip())
-            cur = ""
-    if cur.strip():
-        lines.append(cur.strip())
-    return r"\N".join(lines[:3])
+    if len(clean) <= max_chars:
+        return clean
+
+    # 优先按标点断行，且严格控制在最多 2 行、两边尽量均衡（杜绝末 1~2 字孤悬第三行）
+    puncts = set("，。！？、；：,.!?; ")
+    mid = len(clean) / 2.0
+    best_idx = -1
+    best_score = 1e9
+    for idx, ch in enumerate(clean[:-1]):
+        if ch not in puncts:
+            continue
+        left_len = idx + 1
+        right_len = len(clean) - left_len
+        if left_len < 3 or right_len < 3:
+            continue
+        # 只有两行都不超出单行容量时，才采用该标点断行，避免渲染器二次折出第 3 行
+        if left_len <= max_chars + 1 and right_len <= max_chars + 1:
+            score = abs(left_len - mid)
+            if score < best_score:
+                best_score = score
+                best_idx = left_len
+
+    if best_idx > 0:
+        left = clean[:best_idx].strip()
+        right = clean[best_idx:].strip()
+        if left and right:
+            return f"{left}\\N{right}"
+
+    # 若单句较长且无合适的标点居中点，直接按中点均衡拆成 2 行（保证最多 2 行）
+    split_at = (len(clean) + 1) // 2
+    # 如果中点附近 ±2 字内有标点，优先贴靠标点
+    for offset in (0, -1, 1, -2, 2):
+        cand = split_at + offset
+        if 3 <= cand <= len(clean) - 3 and clean[cand - 1] in puncts:
+            split_at = cand
+            break
+    left = clean[:split_at].strip()
+    right = clean[split_at:].strip()
+    return f"{left}\\N{right}" if (left and right) else clean
 
 
 def _write_ass_file(path: str, entries: list[tuple[float, float, str]], width: int, height: int) -> None:
-    font_size = 44 if width <= 720 else 50
+    font_size = 38 if width <= 720 else 46
     margin_v = 130 if height > width else 64
-    max_chars = 13 if height > width else 22
+    max_chars = 16 if height > width else 24
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
@@ -416,5 +441,76 @@ def compose_ecommerce_video(
             "duration_sec": round(probe_duration(out_path) or total_dur, 2),
             "size": os.path.getsize(out_path),
         }
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def extract_video_frames(video_path: str, media_dir: str, prefix: str = "frame") -> list[dict[str, Any]]:
+    """用 FFmpeg 抽取视频首/中/尾 3 帧落盘到 media_dir，用于质检与成片验收。"""
+    ffmpeg = get_ffmpeg_exe()
+    os.makedirs(media_dir, exist_ok=True)
+    dur = probe_duration(video_path) or 3.0
+    stamps = [
+        round(min(0.4, dur * 0.1), 2),
+        round(dur * 0.5, 2),
+        round(max(0.1, dur - 0.35), 2),
+    ]
+    out: list[dict[str, Any]] = []
+    for idx, ts in enumerate(stamps):
+        fname = f"{prefix}_{uuid.uuid4().hex[:10]}_{idx + 1}.png"
+        fpath = os.path.join(media_dir, fname)
+        subprocess.run(
+            [ffmpeg, "-y", "-ss", f"{ts:.2f}", "-i", video_path, "-frames:v", "1", "-q:v", "2", fpath],
+            capture_output=True,
+            timeout=30,
+        )
+        if os.path.isfile(fpath) and os.path.getsize(fpath) > 200:
+            out.append({"filename": fname, "path": fpath, "timestamp": ts})
+    return out
+
+
+def extract_last_frame(video_path: str, tmp_dir: str) -> str:
+    """抽取视频最后一帧 PNG 供下一镜尾帧衔接。"""
+    ffmpeg = get_ffmpeg_exe()
+    dur = probe_duration(video_path) or 3.0
+    ts = max(0.05, dur - 0.15)
+    dst = os.path.join(tmp_dir, f"tail_{uuid.uuid4().hex[:8]}.png")
+    res = subprocess.run(
+        [ffmpeg, "-y", "-ss", f"{ts:.2f}", "-i", video_path, "-frames:v", "1", "-q:v", "2", dst],
+        capture_output=True,
+        timeout=30,
+    )
+    if res.returncode != 0 or not os.path.isfile(dst):
+        raise RuntimeError("抽取上一镜尾帧失败")
+    return dst
+
+
+def render_kenburns_clip(image_url_or_data: str, duration: float, media_dir: str, aspect_ratio: str = "9:16") -> dict[str, Any]:
+    """人工选择「用原图慢推降级」时，把商品图/定妆图生成平滑慢推镜头 MP4。"""
+    ffmpeg = get_ffmpeg_exe()
+    os.makedirs(media_dir, exist_ok=True)
+    ar = (aspect_ratio or "9:16").strip()
+    w, h = (1280, 720) if ar == "16:9" else (720, 720) if ar == "1:1" else (720, 1280)
+    dur = max(2.0, min(10.0, float(duration or 5.0)))
+    frames = max(30, int(dur * 30))
+    tmp_dir = tempfile.mkdtemp(prefix="ecom_kb_")
+    try:
+        img_path = _materialize_media(image_url_or_data, media_dir, tmp_dir, "kb_img", ".png")
+        out_name = f"kb_{uuid.uuid4().hex}.mp4"
+        out_path = os.path.join(media_dir, out_name)
+        vf = (
+            f"scale={w * 2}:{h * 2}:force_original_aspect_ratio=increase,"
+            f"crop={w * 2}:{h * 2},"
+            f"zoompan=z='min(zoom+0.0012,1.15)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={w}x{h}:fps=30,"
+            "format=yuv420p"
+        )
+        res = subprocess.run(
+            [ffmpeg, "-y", "-loop", "1", "-i", img_path, "-t", f"{dur:.2f}", "-vf", vf,
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", out_path],
+            capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=60,
+        )
+        if res.returncode != 0 or not os.path.isfile(out_path):
+            raise RuntimeError(f"原图慢推降级渲染失败：{res.stderr[-250:]}")
+        return {"filename": out_name, "path": out_path, "duration_sec": dur, "size": os.path.getsize(out_path)}
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

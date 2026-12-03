@@ -270,7 +270,7 @@ async function pollOpenAIVideoTask(config: AiConfig, task: VideoGenerationTask, 
             museReplyText: video.reply_text || undefined,
         };
         const url = videoResultUrl(video);
-        if (url) return { status: "completed", result: { ...(await videoResultFromUrl(url, options)), ...museMeta } };
+        if (url) return { status: "completed", result: { ...(await videoResultFromUrl(url, options)), url, ...museMeta } };
         if (video.status === "completed") {
             const content = await axios.get<Blob>(aiApiUrl(config, `/videos/${task.id}/content`), { headers: aiHeaders(config), responseType: "blob", signal: options?.signal });
             await assertVideoBlob(content.data);

@@ -106,6 +106,7 @@ export type CanvasNodeMetadata = {
     videos?: CanvasNodeVideo[];
     primaryVideoId?: string;
     storageKey?: string;
+    poolMediaUrl?: string;
     mimeType?: string;
     bytes?: number;
     durationMs?: number;
@@ -115,6 +116,8 @@ export type CanvasNodeMetadata = {
     museAccountId?: string;
     museReplyText?: string;
     museChatHistory?: MuseChatMessage[];
+    workflowGroupId?: string;
+    ecommerceRole?: "product_master" | "visual_bible" | "keyframe_prompt" | "keyframe_image" | "video_prompt" | "video_shot";
     ecommerceProject?: import("@/lib/ecommerce-guardrails").EcommerceProjectState;
     groupId?: string;
     interactive?: boolean; // Plugin node interaction/move state; see CanvasNodeDefinition.interactionToggle.

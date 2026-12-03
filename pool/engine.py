@@ -1076,12 +1076,13 @@ class MuseEngine:
     _ATT_JS = (
         "(function(){"
         "var list = []; var seen = new Set();"
-        "var userBubbles = document.querySelectorAll('[class*=chat-user-bubble], [class*=\"group/msg\"]');"
+        "var userBubbles = [].slice.call(document.querySelectorAll('[class*=\"user-bubble\"], [data-testid*=\"user-message\"]'))"
+        ".filter(function(b){ return !/agent-bubble/.test(b.className || ''); });"
         "var lastUser = userBubbles.length ? userBubbles[userBubbles.length - 1] : null;"
         "function addEl(el, tid){"
         "  if(!el || seen.has(el)) return;"
         "  seen.add(el);"
-        "  if(el.closest('form, [class*=chat-user-bubble], [class*=\"group/msg\"]')) return;"
+        "  if(el.closest('form, [class*=\"user-bubble\"], [data-testid*=\"user-message\"]')) return;"
         "  var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);"
         "  var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);"
         "  var isVid = (tid || '').includes('video') || !!v;"
@@ -1449,7 +1450,13 @@ class MuseEngine:
                 refusal_last, refusal_stable = "", 0
 
             has_new_att = (len(matching_atts) > 0) if is_followup else (len(atts) > base_att_cnt)
-            if is_new_agent_reply and cur_txt and not has_stop and not has_new_att:
+            has_pending_video_card = expect == "video" and any(
+                (not is_followup or a.get("afterLastUser"))
+                and ("video" in (a.get("tid") or "").lower())
+                and ((a.get("vSrc") or a.get("src") or "") not in baseline_sources)
+                for a in atts
+            )
+            if is_new_agent_reply and cur_txt and not has_stop and not has_new_att and not has_pending_video_card:
                 # Media-status text can precede a real attachment; do not fail on it.
                 is_media_report = self._media_status_pending(cur_txt)
                 if not is_media_report:
@@ -1688,78 +1695,118 @@ class MuseEngine:
 
     def chat_stream(self, cookies: dict, prompt: str, expires: dict | None = None,
                     timeout: int | None = None, account_id: str | None = None,
-                    stop_event=None):
-        """发一条消息，流式 yield 增量文本。"""
+                    stop_event=None, reference_images: list[str] | None = None):
+        """发一条消息（可选附带参考图片），流式 yield 增量文本。"""
         timeout = int(timeout or getattr(self.cfg, "chat_timeout", 300))
+        refs = [r for r in (reference_images or []) if r]
         self.ensure_page(cookies, expires, account_id=account_id)
-        self.reset_thread(for_chat=True)
-        base_agent, base_text, _ = self._poll_chat()
-        self._send(prompt)
+        # 带图片分析时强制开干净新会话，避免历史对话或残留附件污染看图结果
+        self.reset_thread(for_chat=not refs)
+        upload = self._attach_images(refs) if refs else None
+        if not refs:
+            self._clear_attachments()
+        try:
+            base_agent, base_text, _ = self._poll_chat()
+            send_res = self._send(prompt)
+            if send_res not in ("clicked", "enter-sent"):
+                raise MuseGenerationError(f"提示词发送未确认（{send_res}），请重试")
 
-        t_sent = time.time()
-        deadline = t_sent + timeout
-        first_token_deadline = min(deadline, t_sent + 40.0)
-        sent, last, stable = "", None, 0
-        got_first = False
+            t_sent = time.time()
+            deadline = t_sent + timeout
+            first_token_deadline = min(deadline, t_sent + (90.0 if refs else 55.0))
+            still_sending_after = 24.0 if refs else 14.0
+            sent, last, stable = "", None, 0
+            last_cnt = base_agent
+            last_change_at = t_sent
+            got_first = False
 
-        # 1. 等待助手生成并开始吐字（高频 60ms 采样，捕获到首批增量文字瞬间 yield 出去）
-        while time.time() < first_token_deadline:
-            if stop_event is not None and stop_event.is_set():
-                return
-            time.sleep(0.06)
-            cnt, cur, has_stop = self._poll_chat()
-            if not cur or (cnt <= base_agent and cur == base_text):
-                if time.time() - t_sent > 14.0:
-                    try:
-                        tail = self.page.js("document.body.innerText.slice(-500)") or ""
-                    except Exception:
-                        tail = ""
-                    if "Still sending" in tail or "Connecting..." in tail:
-                        raise MuseGenerationError("云端 VM 连接超时 (Still sending)")
-                continue
+            # 1. 等待助手生成并开始吐字（高频 60ms 采样，捕获到首批增量文字瞬间 yield 出去）
+            while time.time() < first_token_deadline:
+                if stop_event is not None and stop_event.is_set():
+                    return
+                time.sleep(0.06)
+                cnt, cur, has_stop = self._poll_chat()
+                if not cur or (cnt <= base_agent and cur == base_text):
+                    if time.time() - t_sent > still_sending_after:
+                        try:
+                            tail = self.page.js("document.body.innerText.slice(-500)") or ""
+                        except Exception:
+                            tail = ""
+                        if "Still sending" in tail or "Connecting..." in tail:
+                            raise MuseGenerationError("云端 VM 连接超时 (Still sending)")
+                    continue
 
-            delta = _incremental_delta(sent, cur)
-            if delta:
-                sent = cur
-                yield delta
-                last = cur
-                got_first = True
-                break
-
-        if not got_first:
-            raise MuseGenerationError("等待助手首字响应超时")
-
-        # 2. 持续捕获增量文本
-        while time.time() < deadline:
-            if stop_event is not None and stop_event.is_set():
-                return
-            time.sleep(0.06)
-            cnt, cur, has_stop = self._poll_chat()
-            if not cur:
-                continue
-
-            if cur != last:
-                delta = cur[len(sent):] if cur.startswith(sent) else cur
+                delta = _incremental_delta(sent, cur)
                 if delta:
                     sent = cur
                     yield delta
-                last, stable = cur, 0
-            else:
-                stable += 1
-                # Stop 按钮消失说明前端生成彻底结束，连续 3 次（约 0.18s）无新文本即正常退出
-                if not has_stop and stable >= 3:
-                    return
-                # Stop 按钮仍在时绝不过早截断（模型思考、代码块或网络抖动），允许等待至 stable >= 80（约 5s）防卡死
-                if has_stop and stable >= 80:
-                    return
+                    last = cur
+                    last_cnt = cnt
+                    last_change_at = time.time()
+                    got_first = True
+                    break
 
-        raise MuseGenerationError("等待助手回复超时")
+            if not got_first:
+                raise MuseGenerationError("等待助手首字响应超时")
+
+            # 2. 持续捕获增量文本（支持 Muse 多气泡输出与 Markdown/代码块重排防重复）
+            while time.time() < deadline:
+                if stop_event is not None and stop_event.is_set():
+                    return
+                time.sleep(0.06)
+                cnt, cur, has_stop = self._poll_chat()
+                if not cur:
+                    continue
+
+                if cnt > last_cnt:
+                    # 同一轮回复产生新的助手气泡（常见于看图思考后再输出最终 JSON）
+                    delta = ("\n" + cur) if sent else cur
+                    sent = cur
+                    last = cur
+                    last_cnt = cnt
+                    stable = 0
+                    last_change_at = time.time()
+                    yield delta
+                elif cur != last:
+                    delta = _incremental_delta(sent, cur)
+                    if (
+                        not delta
+                        and len(sent) < 120
+                        and not any(ch in sent for ch in "{[")
+                        and cur.lstrip().startswith(("{", "[", "```"))
+                    ):
+                        # 气泡从短暂思考提示词替换为正式 JSON，整段补发防漏词
+                        delta = "\n" + cur
+                    if delta:
+                        sent = cur
+                        yield delta
+                    last = cur
+                    stable = 0
+                    last_change_at = time.time()
+                else:
+                    stable += 1
+                    idle_sec = time.time() - last_change_at
+                    # Stop 按钮消失说明前端生成彻底结束，连续 ~0.36s 无新文本即正常退出
+                    if not has_stop and stable >= 6:
+                        return
+                    # Stop 按钮仍在说明模型仍在看图/思考/流式吐字，最长宽限 45s 防止中途截断 JSON
+                    if has_stop and idle_sec >= 45.0:
+                        return
+
+            raise MuseGenerationError("等待助手回复超时")
+        finally:
+            if upload:
+                shutil.rmtree(upload["dir"], ignore_errors=True)
 
     def chat(self, cookies: dict, prompt: str, expires: dict | None = None,
-             timeout: int | None = None, account_id: str | None = None) -> str:
+             timeout: int | None = None, account_id: str | None = None,
+             reference_images: list[str] | None = None) -> str:
         """发一条消息，返回完整回复文本（非流式）。"""
         out = ""
-        for chunk in self.chat_stream(cookies, prompt, expires, timeout, account_id=account_id):
+        for chunk in self.chat_stream(
+            cookies, prompt, expires, timeout,
+            account_id=account_id, reference_images=reference_images,
+        ):
             out += chunk
         return out
 
@@ -1970,6 +2017,24 @@ class MuseEngine:
             except (binascii.Error, ValueError) as exc:
                 raise MuseGenerationError("参考图 Data URL 编码无效") from exc
             return checked(data, mime)
+
+        local_media_name = ""
+        if img.startswith("/v1/media/"):
+            local_media_name = img[len("/v1/media/"):].split("?", 1)[0].strip()
+        elif img.startswith(("http://", "https://")):
+            parsed = urllib.parse.urlsplit(img)
+            host = (parsed.hostname or "").lower()
+            if host in ("127.0.0.1", "localhost", "::1") and parsed.path.startswith("/v1/media/"):
+                local_media_name = parsed.path[len("/v1/media/"):].strip()
+        if local_media_name and "/" not in local_media_name and "\\" not in local_media_name and ".." not in local_media_name:
+            local_path = os.path.join(self.cfg.media_dir, local_media_name)
+            if os.path.isfile(local_path):
+                if os.path.getsize(local_path) > MAX_REFERENCE_IMAGE_BYTES:
+                    raise MuseGenerationError(
+                        f"单个参考素材超过 {MAX_REFERENCE_IMAGE_BYTES // _MIB} MiB 限制")
+                with open(local_path, "rb") as f:
+                    return checked(f.read(MAX_REFERENCE_IMAGE_BYTES + 1),
+                                   mimetypes.guess_type(local_path)[0] or "", name=local_path)
 
         if img.startswith(("http://", "https://")):
             try:

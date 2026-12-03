@@ -10,6 +10,7 @@ export const SHOT_ROLE_META: Record<EcommerceShotRole, { label: string; color: s
 };
 
 export type EcommerceProductAnalysis = {
+    productName?: string;
     category: string;
     targetUserAndScenario: string;
     visualBible: string; // 全片视觉锚点（台面材质/统一光线色温/人物手部特征/产品硬结构）
@@ -29,6 +30,7 @@ export type EcommerceShot = {
     id: string;
     index: number;
     role?: EcommerceShotRole;
+    keyframePrompt?: string;
     visualPrompt: string;
     voiceover: string;
     refImageId: string;
@@ -37,6 +39,9 @@ export type EcommerceShot = {
     status: "idle" | "generating" | "done" | "error";
     error?: string;
     canvasNodeId?: string;
+    keyframeNodeId?: string;
+    keyframePromptNodeId?: string;
+    videoPromptNodeId?: string;
     keyframeUrl?: string;
     keyframeStorageKey?: string;
     keyframeStatus?: "idle" | "generating" | "done" | "error";
@@ -50,9 +55,14 @@ export type EcommerceProjectState = {
     productName: string;
     sellingPoints: string;
     productAnalysis?: EcommerceProductAnalysis;
+    workflowGroupId?: string;
+    canvasGroupId?: string;
+    bibleNodeId?: string;
     useSharedThread?: boolean;
+    useAiKeyframes?: boolean; // 默认 false：直接用真实商品原图生视频+尾帧串联，避免 AI 二次重画产品变形
     sharedThreadUrl?: string;
     sharedAccountId?: string;
+    backendJobId?: string;
     targetDuration: number;
     aspectRatio: "9:16" | "16:9" | "1:1";
     voice: string;
@@ -131,6 +141,12 @@ export function auditVisualPrompt(prompt: string): string[] {
     const text = (prompt || "").trim();
     if (!text) return [];
     const hits = STYLE_SPAM_WORDS.filter((w) => new RegExp(w, "i").test(text));
+    if (/(?:翻转|调头|换另一端|换另一头|180度|空中旋转|再换用)/.test(text)) {
+        hits.push("⚠单镜翻转易变形（建议单向动作）");
+    }
+    if (/(?:钩形弯刃|钩刃|利刃|锋利刀刃|爪刀|锯齿刃)/.test(text)) {
+        hits.push("⚠尖锐刃/钩词易诱发变形（建议改用平滑弧边）");
+    }
     return hits;
 }
 

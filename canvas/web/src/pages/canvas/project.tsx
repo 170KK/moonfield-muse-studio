@@ -59,7 +59,7 @@ import { buildCanvasResourceReferences, buildNodeMentionReferences, getGroupReso
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
 import { applyNodeConfigPatch, audioMetadata, buildAudioGenerationMetadata, buildImageGenerationMetadata, createCanvasNode, imageMetadata, videoMetadata } from "@/lib/canvas/canvas-node-factory";
 import { autoArrangeCanvasNodes } from "@/lib/canvas/canvas-auto-layout";
-import { applyGroupSelection, applyUngroupSelection, canGroupSelectedNodes, canUngroupSelectedNodes, collectGroupMemberNodes, findContainingGroupId, findGroupDropTarget, focusViewportForNode, getConnectionTargetAnchor, getGroupWrapRect, normalizeConnection, snapNodesIntoGroup } from "@/lib/canvas/canvas-node-geometry";
+import { applyGroupSelection, applyUngroupSelection, canGroupSelectedNodes, canUngroupSelectedNodes, collectGroupMemberNodes, findContainingGroupId, findGroupDropTarget, focusViewportForNode, getConnectionTargetAnchor, getGroupWrapRect, nodeBounds, normalizeConnection, snapNodesIntoGroup } from "@/lib/canvas/canvas-node-geometry";
 import {
     applyPromptParameters,
     audioExtension,
@@ -342,41 +342,88 @@ function InfiniteCanvasPage() {
 
     const completeVideoNodeTask = useCallback(
         async (nodeId: string, config: Parameters<typeof buildGenerationConfig>[0], prompt: string, images: Parameters<typeof createVideoGenerationTask>[2], signal: AbortSignal, extra: CanvasNodeData["metadata"] = {}, videos: ReferenceVideo[] = [], audios: ReferenceAudio[] = []) => {
-            const task = await createVideoGenerationTask(config, prompt, images, { signal, videos, audios });
+            // 同链节点自动继承共享 Muse 线程（优先同 workflowGroupId 兄弟节点，其次上游视频节点）
+            const curNode = nodesRef.current.find((n) => n.id === nodeId);
+            const wfGroupId = curNode?.metadata?.workflowGroupId || extra.workflowGroupId;
+            let inheritedThreadUrl = extra.museThreadUrl || curNode?.metadata?.museThreadUrl;
+            let inheritedAccountId = extra.museAccountId || curNode?.metadata?.museAccountId;
+            if (!inheritedThreadUrl && wfGroupId) {
+                const siblingWithThread = nodesRef.current.find(
+                    (n) => n.id !== nodeId && n.metadata?.workflowGroupId === wfGroupId && Boolean(n.metadata?.museThreadUrl),
+                );
+                if (siblingWithThread?.metadata?.museThreadUrl) {
+                    inheritedThreadUrl = siblingWithThread.metadata.museThreadUrl;
+                    inheritedAccountId = siblingWithThread.metadata.museAccountId || inheritedAccountId;
+                }
+            }
+            if (!inheritedThreadUrl) {
+                const upWithThread = connectionsRef.current
+                    .filter((c) => c.toNodeId === nodeId)
+                    .map((c) => nodesRef.current.find((n) => n.id === c.fromNodeId))
+                    .find((n) => Boolean(n?.metadata?.museThreadUrl));
+                if (upWithThread?.metadata?.museThreadUrl) {
+                    inheritedThreadUrl = upWithThread.metadata.museThreadUrl;
+                    inheritedAccountId = upWithThread.metadata.museAccountId || inheritedAccountId;
+                }
+            }
+
+            const task = await createVideoGenerationTask(config, prompt, images, {
+                signal,
+                videos,
+                audios,
+                threadUrl: inheritedThreadUrl,
+                accountId: inheritedAccountId,
+            });
             if (task.provider !== "plugin") {
                 setNodes((prev) => prev.map((item) => (item.id === nodeId ? { ...item, metadata: { ...item.metadata, videoTaskId: task.id, videoTaskProvider: task.provider === "gemini" ? "gemini" : "openai", model: config.model } } : item)));
             }
             const rawResult = await waitForVideoGenerationTask(config, task, { signal });
             const video = await storeGeneratedVideo(rawResult);
+            const resolvedThreadUrl = rawResult.museThreadUrl || inheritedThreadUrl;
+            const resolvedAccountId = rawResult.museAccountId || inheritedAccountId;
             setNodes((prev) =>
                 prev.map((item) => {
-                    if (item.id !== nodeId) return item;
-                    const now = new Date().toISOString();
-                    const prevHistory = item.metadata?.museChatHistory || [];
-                    const nextHistory =
-                        rawResult.museThreadUrl || rawResult.museReplyText
-                            ? [
-                                  ...prevHistory,
-                                  { id: nanoid(), role: "user" as const, text: prompt || "生成视频", createdAt: now },
-                                  {
-                                      id: nanoid(),
-                                      role: "muse" as const,
-                                      text: rawResult.museReplyText || "视频已生成，如有不满意的地方可以直接在这里告诉我哪里需要修改。",
-                                      mediaUrl: video.url,
-                                      mediaKind: "video" as const,
-                                      createdAt: now,
-                                  },
-                              ]
-                            : prevHistory;
-                    return applyGeneratedVideo(item, video, {
-                        prompt,
-                        model: config.model,
-                        ...extra,
-                        ...(rawResult.museThreadUrl ? { museThreadUrl: rawResult.museThreadUrl } : {}),
-                        ...(rawResult.museAccountId ? { museAccountId: rawResult.museAccountId } : {}),
-                        ...(rawResult.museReplyText ? { museReplyText: rawResult.museReplyText } : {}),
-                        ...(nextHistory.length ? { museChatHistory: nextHistory } : {}),
-                    });
+                    if (item.id === nodeId) {
+                        const now = new Date().toISOString();
+                        const prevHistory = item.metadata?.museChatHistory || [];
+                        const nextHistory =
+                            resolvedThreadUrl || rawResult.museReplyText
+                                ? [
+                                      ...prevHistory,
+                                      { id: nanoid(), role: "user" as const, text: prompt || "生成视频", createdAt: now },
+                                      {
+                                          id: nanoid(),
+                                          role: "muse" as const,
+                                          text: rawResult.museReplyText || "视频已生成，如有不满意的地方可以直接在这里告诉我哪里需要修改。",
+                                          mediaUrl: video.url,
+                                          mediaKind: "video" as const,
+                                          createdAt: now,
+                                      },
+                                  ]
+                                : prevHistory;
+                        return applyGeneratedVideo(item, video, {
+                            prompt,
+                            model: config.model,
+                            ...extra,
+                            ...(rawResult.url ? { poolMediaUrl: rawResult.url } : {}),
+                            ...(resolvedThreadUrl ? { museThreadUrl: resolvedThreadUrl } : {}),
+                            ...(resolvedAccountId ? { museAccountId: resolvedAccountId } : {}),
+                            ...(rawResult.museReplyText ? { museReplyText: rawResult.museReplyText } : {}),
+                            ...(nextHistory.length ? { museChatHistory: nextHistory } : {}),
+                        });
+                    }
+                    // 把同一条带货/导演工作流的 Muse 线程同步给同组所有下游节点，保证画布任意逐镜点击都复用同一线程
+                    if (wfGroupId && resolvedThreadUrl && item.metadata?.workflowGroupId === wfGroupId && !item.metadata?.museThreadUrl) {
+                        return {
+                            ...item,
+                            metadata: {
+                                ...item.metadata,
+                                museThreadUrl: resolvedThreadUrl,
+                                ...(resolvedAccountId ? { museAccountId: resolvedAccountId } : {}),
+                            },
+                        };
+                    }
+                    return item;
                 }),
             );
         },
@@ -976,7 +1023,27 @@ function InfiniteCanvasPage() {
     const handleBuildFullWorkflow = useCallback(
         ({ sourceNodeId, scriptText, workflow, aspectRatio, imageCount = 1 }: { sourceNodeId?: string; scriptText: string; workflow: DirectorStructuredWorkflow; aspectRatio: "16:9" | "9:16"; imageCount?: number }) => {
             const existingSource = sourceNodeId ? nodesRef.current.find((n) => n.id === sourceNodeId) : undefined;
-            const origin = existingSource ? existingSource.position : getCanvasCenter();
+            const center = getCanvasCenter();
+            const existingOthers = nodesRef.current.filter((n) => n.id !== existingSource?.id);
+            const estWidth = 2680;
+            const estHeight = Math.max(1, workflow.segments.length, workflow.characters.length + workflow.scenes.length + workflow.props.length) * 340;
+            let origin = existingSource ? existingSource.position : { x: center.x - estWidth / 2, y: center.y - estHeight / 2 };
+            if (!existingSource && existingOthers.length > 0) {
+                const pad = 160;
+                const overlaps = existingOthers.some(
+                    (n) =>
+                        origin.x < n.position.x + n.width + pad &&
+                        origin.x + estWidth + pad > n.position.x &&
+                        origin.y < n.position.y + n.height + pad &&
+                        origin.y + estHeight + pad > n.position.y,
+                );
+                if (overlaps) {
+                    const b = nodeBounds(existingOthers);
+                    origin = { x: b.right + 220, y: b.top };
+                }
+            }
+            const wfGroupId = `dir-wf-${nanoid(8)}`;
+            const groupNodeId = `group-dir-${Date.now()}-${nanoid(4)}`;
             const newNodes: CanvasNodeData[] = [];
             const newConns: CanvasConnection[] = [];
 
@@ -985,12 +1052,12 @@ function InfiniteCanvasPage() {
                 setNodes((prev) =>
                     prev.map((n) =>
                         n.id === existingSource.id
-                            ? { ...n, title: "总脚本与分镜", metadata: { ...n.metadata, content: scriptText } }
+                            ? { ...n, title: "总脚本与分镜", metadata: { ...n.metadata, content: scriptText, groupId: groupNodeId, workflowGroupId: wfGroupId } }
                             : n,
                     ),
                 );
             } else {
-                const scriptNode = createCanvasNode(CanvasNodeType.Text, { x: origin.x, y: origin.y }, { content: scriptText });
+                const scriptNode = createCanvasNode(CanvasNodeType.Text, { x: origin.x, y: origin.y }, { content: scriptText, groupId: groupNodeId, workflowGroupId: wfGroupId });
                 scriptNode.title = "总脚本与分镜";
                 scriptId = scriptNode.id;
                 newNodes.push(scriptNode);
@@ -1007,10 +1074,10 @@ function InfiniteCanvasPage() {
             const assetImageByName = new Map<string, string>();
             const assetImageIds: string[] = [];
             assetEntries.forEach((item, idx) => {
-                const y = origin.y + idx * 290;
-                const cardNode = createCanvasNode(CanvasNodeType.Text, { x: origin.x + 360, y }, { content: item.prompt, remark: item.kind });
+                const y = origin.y + idx * 320;
+                const cardNode = createCanvasNode(CanvasNodeType.Text, { x: origin.x + 390, y }, { content: item.prompt, remark: item.kind, groupId: groupNodeId, workflowGroupId: wfGroupId });
                 cardNode.title = item.label;
-                const imgNode = createCanvasNode(CanvasNodeType.Image, { x: origin.x + 740, y }, {
+                const imgNode = createCanvasNode(CanvasNodeType.Image, { x: origin.x + 800, y }, {
                     model: effectiveConfig.imageModel || effectiveConfig.model,
                     size: computeMediaSize("2k", item.size),
                     quality: effectiveConfig.quality && effectiveConfig.quality !== "auto" ? effectiveConfig.quality : "high",
@@ -1018,6 +1085,8 @@ function InfiniteCanvasPage() {
                     prompt: item.aiPrompt,
                     negativePrompt: item.kind === "人物资产" ? [sharedNegativePrompt, "no weapons, no swords, no scabbards, no handheld props"].filter(Boolean).join(", ") : sharedNegativePrompt,
                     remark: item.kind,
+                    groupId: groupNodeId,
+                    workflowGroupId: wfGroupId,
                 });
                 imgNode.title = item.label;
                 newNodes.push(cardNode, imgNode);
@@ -1030,17 +1099,17 @@ function InfiniteCanvasPage() {
             // 第 4-7 列：分镜参考图提示词 -> 分镜首帧/参考图 -> 分镜视频提示词 -> 分镜视频（S01 -> S02 连续接力）
             let prevVideoId: string | undefined;
             workflow.segments.forEach((seg, idx) => {
-                const y = origin.y + idx * 320;
+                const y = origin.y + idx * 350;
                 const matchedAssetIds = (seg.assetRefs || [])
                     .map((refName) => assetImageByName.get(refName) || [...assetImageByName.entries()].find(([k]) => k.includes(refName) || refName.includes(k))?.[1])
                     .filter((id): id is string => Boolean(id));
                 const segAssetIds = matchedAssetIds.length ? Array.from(new Set(matchedAssetIds)) : assetImageIds;
 
                 const refPromptText = seg.firstFramePrompt?.trim() || `【${seg.id} 分镜首帧参考图】根据关联的人物、场景与道具资产生成 ${seg.title} 首帧参考画面`;
-                const segRefTextNode = createCanvasNode(CanvasNodeType.Text, { x: origin.x + 1140, y }, { content: refPromptText, remark: `${seg.id} 参考图提示词` });
+                const segRefTextNode = createCanvasNode(CanvasNodeType.Text, { x: origin.x + 1220, y }, { content: refPromptText, remark: `${seg.id} 参考图提示词`, groupId: groupNodeId, workflowGroupId: wfGroupId });
                 segRefTextNode.title = `${seg.id} 参考图提示词 · ${seg.title}`;
 
-                const segRefImgNode = createCanvasNode(CanvasNodeType.Image, { x: origin.x + 1520, y }, {
+                const segRefImgNode = createCanvasNode(CanvasNodeType.Image, { x: origin.x + 1630, y }, {
                     model: effectiveConfig.imageModel || effectiveConfig.model,
                     size: computeMediaSize("2k", aspectRatio),
                     quality: effectiveConfig.quality && effectiveConfig.quality !== "auto" ? effectiveConfig.quality : "high",
@@ -1048,13 +1117,15 @@ function InfiniteCanvasPage() {
                     prompt: extractAiPromptForGeneration(refPromptText),
                     negativePrompt: seg.negativePrompt || sharedNegativePrompt,
                     remark: `${seg.id} 首帧参考图`,
+                    groupId: groupNodeId,
+                    workflowGroupId: wfGroupId,
                 });
                 segRefImgNode.title = `${seg.id} 首帧参考图 · ${seg.title}`;
 
-                const segTextNode = createCanvasNode(CanvasNodeType.Text, { x: origin.x + 1900, y }, { content: seg.prompt, remark: `${seg.id} 视频提示词` });
+                const segTextNode = createCanvasNode(CanvasNodeType.Text, { x: origin.x + 2040, y }, { content: seg.prompt, remark: `${seg.id} 视频提示词`, groupId: groupNodeId, workflowGroupId: wfGroupId });
                 segTextNode.title = `${seg.id} 视频提示词 · ${seg.title}`;
 
-                const segVideoNode = createCanvasNode(CanvasNodeType.Video, { x: origin.x + 2280, y }, {
+                const segVideoNode = createCanvasNode(CanvasNodeType.Video, { x: origin.x + 2450, y }, {
                     model: effectiveConfig.videoModel || effectiveConfig.model,
                     size: aspectRatio,
                     seconds: String(seg.duration || 10),
@@ -1062,6 +1133,8 @@ function InfiniteCanvasPage() {
                     prompt: extractAiPromptForGeneration(seg.prompt),
                     negativePrompt: seg.negativePrompt || sharedNegativePrompt,
                     remark: `${seg.id} 视频`,
+                    groupId: groupNodeId,
+                    workflowGroupId: wfGroupId,
                 });
                 segVideoNode.title = `${seg.id} 视频 · ${seg.title}`;
 
@@ -1079,11 +1152,25 @@ function InfiniteCanvasPage() {
                 prevVideoId = segVideoNode.id;
             });
 
-            setNodes((prev) => [...prev, ...newNodes]);
+            const membersForRect = existingSource ? [existingSource, ...newNodes] : newNodes;
+            const rect = getGroupWrapRect(membersForRect);
+            const groupNode: CanvasNodeData = {
+                id: groupNodeId,
+                type: CanvasNodeType.Group,
+                title: "导演分镜工作流（拖动标题栏可整组移动）",
+                position: { x: rect.x, y: rect.y },
+                width: rect.width,
+                height: rect.height,
+                metadata: { status: NODE_STATUS_SUCCESS, workflowGroupId: wfGroupId },
+            };
+
+            setNodes((prev) => [...prev, groupNode, ...newNodes]);
             setConnections((prev) => [...prev, ...newConns]);
+            setSelectedNodeIds(new Set([groupNodeId]));
+            setViewport(focusViewportForNode(groupNode, size));
             setDirectorOpen(false);
         },
-        [effectiveConfig.imageModel, effectiveConfig.model, effectiveConfig.videoModel, getCanvasCenter, setConnections, setNodes],
+        [effectiveConfig.imageModel, effectiveConfig.model, effectiveConfig.quality, effectiveConfig.videoModel, getCanvasCenter, setConnections, setNodes, setSelectedNodeIds, setViewport, size],
     );
 
     const setConnecting = useCallback((next: ConnectionHandle | null) => {
@@ -1118,6 +1205,17 @@ function InfiniteCanvasPage() {
             const exists = connectionsRef.current.some((conn) => conn.fromNodeId === fromNodeId && conn.toNodeId === toNodeId);
             if (!exists) {
                 setConnections((prev) => [...prev, { id: `conn-${Date.now()}`, fromNodeId, toNodeId }]);
+                const fromNode = nodesRef.current.find((n) => n.id === fromNodeId);
+                const toNode = nodesRef.current.find((n) => n.id === toNodeId);
+                if (fromNode?.type === CanvasNodeType.Video && toNode?.type === CanvasNodeType.Video) {
+                    const curMode = toNode.metadata?.continuityMode;
+                    if (!curMode || curMode === "ref-only") {
+                        setNodes((prev) =>
+                            prev.map((n) => (n.id === toNodeId ? { ...n, metadata: { ...n.metadata, continuityMode: "both" } } : n)),
+                        );
+                        message.info("已连接上游视频：下游节点已自动开启「尾帧+设定叠加」，生成时自动抽上一镜尾帧作首帧");
+                    }
+                }
             }
             setContextMenu(null);
         },
@@ -1133,7 +1231,12 @@ function InfiniteCanvasPage() {
                 message.warning(t("canvas.projectPage.configConnection"));
                 return;
             }
-            setNodes((prev) => [...prev, newNode]);
+            const fromNode = nodesRef.current.find((n) => n.id === connection.fromNodeId);
+            const finalNewNode =
+                fromNode?.type === CanvasNodeType.Video && newNode.type === CanvasNodeType.Video
+                    ? { ...newNode, metadata: { ...newNode.metadata, continuityMode: "both" as const } }
+                    : newNode;
+            setNodes((prev) => [...prev, finalNewNode]);
             setConnections((prev) => [...prev, { id: nanoid(), ...connection }]);
             setSelectedNodeIds(new Set([newNode.id]));
             setSelectedConnectionId(null);
@@ -3078,8 +3181,18 @@ function InfiniteCanvasPage() {
             const runController = startGenerationRequest(nodeId, nodeId, nodeId);
             const sourceTextContent = sourceNode?.type === CanvasNodeType.Text ? sourceNode.metadata?.content?.trim() || "" : "";
             const editingTextNode = mode === "text" && Boolean(sourceTextContent);
+            const upstreamPromptNode = connectionsRef.current
+                .filter((c) => c.toNodeId === nodeId)
+                .map((c) => nodesRef.current.find((n) => n.id === c.fromNodeId))
+                .find((n) => n?.type === CanvasNodeType.Text && (n.metadata?.ecommerceRole === "video_prompt" || n.metadata?.ecommerceRole === "keyframe_prompt"));
+            const effectiveInputPrompt =
+                upstreamPromptNode && (upstreamPromptNode.metadata?.content || "").trim() === (prompt || "").trim()
+                    ? ""
+                    : editingTextNode
+                      ? t("canvas.projectPage.editTextPrompt", { source: sourceTextContent, prompt })
+                      : prompt;
             const generationContext = await hydrateNodeGenerationContext(
-                buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, editingTextNode ? t("canvas.projectPage.editTextPrompt", { source: sourceTextContent, prompt }) : prompt),
+                buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, effectiveInputPrompt),
             );
             const rawNeg = (sourceNode?.metadata?.negativePrompt || "").trim();
             let basePrompt = extractAiPromptForGeneration(generationContext.prompt.trim());
@@ -3306,13 +3419,15 @@ function InfiniteCanvasPage() {
                     const videoNode: CanvasNodeData = {
                         id: videoId,
                         type: CanvasNodeType.Video,
-                        title: effectivePrompt.slice(0, 32) || "Generated Video",
+                        title: reuseVideoNode && sourceNode?.title ? sourceNode.title : effectivePrompt.slice(0, 32) || "Generated Video",
                         position: reuseVideoNode ? sourceNode.position : { x: parent.x + (sourceNode?.width || spec.width) + 96, y: parent.y },
                         width: reuseVideoNode ? sourceNode.width : spec.width,
                         height: reuseVideoNode ? sourceNode.height : spec.height,
                         metadata: {
-                            prompt: effectivePrompt,
+                            ...(reuseVideoNode ? sourceNode.metadata : {}),
+                            prompt: prompt || sourceNode?.metadata?.prompt || effectivePrompt,
                             status: NODE_STATUS_LOADING,
+                            errorDetails: undefined,
                             model: resolvedGenConfig.model,
                             size: resolvedGenConfig.size,
                             seconds: resolvedGenConfig.videoSeconds,
@@ -3333,18 +3448,29 @@ function InfiniteCanvasPage() {
                     if (!reuseVideoNode) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: videoId }]);
                     const controller = startGenerationRequest(videoId, nodeId, nodeId, runController);
                     try {
-                        let videoRefImages = generationContext.referenceImages;
+                        // 双图参考顺序锁定：[图1]首帧定妆图/上一镜尾帧 + [图2]原始商品母图 + 其余用户手动连入参考图
+                        const roleByNodeId = new Map(nodesRef.current.map((n) => [n.id, n.metadata?.ecommerceRole]));
+                        const keyframeRefs = generationContext.referenceImages.filter((img) => roleByNodeId.get(img.id) === "keyframe_image");
+                        const masterRefs = generationContext.referenceImages.filter((img) => roleByNodeId.get(img.id) === "product_master");
+                        const otherRefs = generationContext.referenceImages.filter((img) => {
+                            const r = roleByNodeId.get(img.id);
+                            return r !== "keyframe_image" && r !== "product_master";
+                        });
+                        let videoRefImages = [...keyframeRefs, ...masterRefs, ...otherRefs];
+                        let dualRefPrefix = "";
+                        let tailSourceVideoId = "";
                         const continuityMode = sourceNode?.metadata?.continuityMode || "ref-only";
+                        const upstreamVideoNodes = connectionsRef.current
+                            .filter((conn) => conn.toNodeId === nodeId)
+                            .map((conn) => nodesRef.current.find((n) => n.id === conn.fromNodeId))
+                            .filter((up): up is CanvasNodeData => up?.type === CanvasNodeType.Video);
                         if (continuityMode === "tail-frame" || continuityMode === "both") {
-                            const upstreamVideoConns = connectionsRef.current
-                                .filter((conn) => conn.toNodeId === nodeId)
-                                .map((conn) => nodesRef.current.find((n) => n.id === conn.fromNodeId))
-                                .filter((up): up is CanvasNodeData => up?.type === CanvasNodeType.Video);
-                            const readyUpstream = upstreamVideoConns.find((up) => Boolean(up.metadata?.content) && up.metadata?.status !== NODE_STATUS_LOADING);
-                            if (upstreamVideoConns.length > 0 && !readyUpstream) {
+                            const readyUpstream = upstreamVideoNodes.find((up) => Boolean(up.metadata?.content) && up.metadata?.status !== NODE_STATUS_LOADING);
+                            if (upstreamVideoNodes.length > 0 && !readyUpstream) {
                                 throw new Error("尾帧续接模式下，请先等上游视频生成完成后再生成（当前无法抽取尾帧）");
                             }
                             if (readyUpstream?.metadata?.content) {
+                                tailSourceVideoId = readyUpstream.id;
                                 const tailBlob = await captureVideoFrame(readyUpstream.metadata.content, "last", 0);
                                 const tailDataUrl = await new Promise<string>((resolve, reject) => {
                                     const reader = new FileReader();
@@ -3353,10 +3479,25 @@ function InfiniteCanvasPage() {
                                     reader.readAsDataURL(tailBlob);
                                 });
                                 const tailRef = { id: `tail-${Date.now()}`, name: "tail-frame.png", type: "image/png", dataUrl: tailDataUrl };
-                                videoRefImages = continuityMode === "tail-frame" ? [tailRef] : [tailRef, ...generationContext.referenceImages];
+                                videoRefImages = continuityMode === "tail-frame" ? [tailRef] : [tailRef, ...masterRefs, ...keyframeRefs, ...otherRefs];
+                                if (continuityMode === "tail-frame") {
+                                    dualRefPrefix = "请严格以[图1]上一镜结尾画面作为本镜首帧平滑延续，保持主体结构、场景光线与动作连贯自然：\n";
+                                } else if (continuityMode === "both" && (masterRefs.length > 0 || otherRefs.length > 0)) {
+                                    dualRefPrefix = "请严格以[图1]上一镜结尾画面作为本镜首帧承接，商品外形结构、比例与材质细节严格以[图2]原始商品主图为准：\n";
+                                }
                             }
+                        } else if (keyframeRefs.length > 0 && masterRefs.length > 0) {
+                            dualRefPrefix = "请严格以[图1]首帧定妆图作为起始画面，商品外形结构、比例与材质细节严格以[图2]原始商品主图为准：\n";
                         }
-                        await completeVideoNodeTask(videoId, resolvedGenConfig, effectivePrompt, videoRefImages, controller.signal, {
+                        // 尾帧模式已抽取上一镜尾帧图作为[图1]，或工作流内单镜切为「纯设定参考」时，不再把整段上游 MP4 错传给模型
+                        const siblingChainVideoIds = new Set(
+                            upstreamVideoNodes
+                                .filter((up) => up.id === tailSourceVideoId || (continuityMode === "ref-only" && Boolean(sourceNode?.metadata?.workflowGroupId) && up.metadata?.workflowGroupId === sourceNode?.metadata?.workflowGroupId))
+                                .map((up) => up.id),
+                        );
+                        const filteredReferenceVideos = generationContext.referenceVideos.filter((v) => !siblingChainVideoIds.has(v.id));
+                        const finalVideoPrompt = dualRefPrefix && !effectivePrompt.includes("[图1]") ? `${dualRefPrefix}${effectivePrompt}` : effectivePrompt;
+                        await completeVideoNodeTask(videoId, resolvedGenConfig, finalVideoPrompt, videoRefImages, controller.signal, {
                             size: resolvedGenConfig.size,
                             seconds: resolvedGenConfig.videoSeconds,
                             vquality: resolvedGenConfig.vquality,
@@ -3364,7 +3505,7 @@ function InfiniteCanvasPage() {
                             watermark: resolvedGenConfig.videoWatermark,
                             videoMode: resolvedGenConfig.videoMode,
                             references: generationReferenceUrls(generationContext),
-                        }, generationContext.referenceVideos, generationContext.referenceAudios);
+                        }, filteredReferenceVideos, generationContext.referenceAudios);
                     } finally {
                         finishGenerationRequest(videoId, controller);
                     }
@@ -3783,15 +3924,17 @@ function InfiniteCanvasPage() {
             try {
                 const generationContext = await hydrateNodeGenerationContext(buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, effectivePrompt));
                 let videoRefImages = generationContext.referenceImages;
+                let retryDualRefPrefix = "";
+                let retryTailSourceVideoId = "";
                 const continuityMode = sourceNode.metadata?.continuityMode || "ref-only";
+                const retryUpstreamVideos = connectionsRef.current
+                    .filter((conn) => conn.toNodeId === nodeId)
+                    .map((conn) => nodesRef.current.find((n) => n.id === conn.fromNodeId))
+                    .filter((up): up is CanvasNodeData => up?.type === CanvasNodeType.Video);
                 if (continuityMode === "tail-frame" || continuityMode === "both") {
-                    const upstreamVideoId = connectionsRef.current.find((conn) => {
-                        if (conn.toNodeId !== nodeId) return false;
-                        const up = nodesRef.current.find((n) => n.id === conn.fromNodeId);
-                        return up?.type === CanvasNodeType.Video && Boolean(up.metadata?.content);
-                    })?.fromNodeId;
-                    const upstreamVideo = upstreamVideoId ? nodesRef.current.find((n) => n.id === upstreamVideoId) : undefined;
+                    const upstreamVideo = retryUpstreamVideos.find((up) => Boolean(up.metadata?.content));
                     if (upstreamVideo?.metadata?.content) {
+                        retryTailSourceVideoId = upstreamVideo.id;
                         const tailBlob = await captureVideoFrame(upstreamVideo.metadata.content, "last", 0);
                         const tailDataUrl = await new Promise<string>((resolve, reject) => {
                             const reader = new FileReader();
@@ -3801,11 +3944,26 @@ function InfiniteCanvasPage() {
                         });
                         const tailRef = { id: `tail-${Date.now()}`, name: "tail-frame.png", type: "image/png", dataUrl: tailDataUrl };
                         videoRefImages = continuityMode === "tail-frame" ? [tailRef] : [tailRef, ...generationContext.referenceImages];
+                        if (continuityMode === "tail-frame") {
+                            retryDualRefPrefix = "请严格以[图1]上一镜结尾画面作为本镜首帧平滑延续，保持主体结构、场景光线与动作连贯自然：\n";
+                        } else if (continuityMode === "both" && generationContext.referenceImages.length > 0) {
+                            retryDualRefPrefix = "请严格以[图1]上一镜结尾画面作为本镜首帧承接，商品外形结构、比例与材质细节严格以[图2]原始商品主图为准：\n";
+                        }
                     }
                 }
-                const task = await createVideoGenerationTask(generationConfig, generationContext.prompt, videoRefImages, {
+                const retrySkipVideoIds = new Set(
+                    retryUpstreamVideos
+                        .filter((up) => up.id === retryTailSourceVideoId || (continuityMode === "ref-only" && Boolean(sourceNode.metadata?.workflowGroupId) && up.metadata?.workflowGroupId === sourceNode.metadata?.workflowGroupId))
+                        .map((up) => up.id),
+                );
+                const retryRefVideos = generationContext.referenceVideos.filter((v) => !retrySkipVideoIds.has(v.id));
+                const retryFinalPrompt =
+                    retryDualRefPrefix && !generationContext.prompt.includes("[图1]")
+                        ? `${retryDualRefPrefix}${generationContext.prompt}`
+                        : generationContext.prompt;
+                const task = await createVideoGenerationTask(generationConfig, retryFinalPrompt, videoRefImages, {
                     signal: controller.signal,
-                    videos: generationContext.referenceVideos,
+                    videos: retryRefVideos,
                     audios: generationContext.referenceAudios,
                 });
                 const rawResult = await waitForVideoGenerationTask(generationConfig, task, { signal: controller.signal });
@@ -5240,32 +5398,116 @@ function InfiniteCanvasPage() {
                         setEcommerceModalOpen(false);
                         setEcommerceEditingNodeId(null);
                     }}
-                    onTriggerCanvasShotGenerate={(canvasNodeId, prompt) => {
-                        void handleGenerateNode(canvasNodeId, "video", prompt);
+                    onFocusCanvasNode={(targetId) => {
+                        setSelectedNodeIds(new Set([targetId]));
+                        setDialogNodeId(targetId);
+                    }}
+                    onRunCanvasKeyframes={async (nodeIds) => {
+                        for (const nid of nodeIds) {
+                            const cur = nodesRef.current.find((n) => n.id === nid);
+                            if (!cur || (cur.metadata?.content && cur.metadata?.status !== NODE_STATUS_ERROR)) continue;
+                            await handleGenerateNode(nid, "image", cur.metadata?.prompt || "");
+                        }
+                        message.success("画布首帧定妆图序列已跑完，请在画布中肉眼核对外观与色温后再生成视频");
+                    }}
+                    onRunCanvasVideos={async (nodeIds) => {
+                        for (const nid of nodeIds) {
+                            const cur = nodesRef.current.find((n) => n.id === nid);
+                            if (!cur || (cur.metadata?.content && cur.metadata?.status !== NODE_STATUS_ERROR)) continue;
+                            await handleGenerateNode(nid, "video", cur.metadata?.prompt || "");
+                            const after = nodesRef.current.find((n) => n.id === nid);
+                            if (after?.metadata?.status === NODE_STATUS_ERROR) {
+                                message.warning(`节点「${after.title}」生成失败，已停在该镜，修改提示词后可继续`);
+                                break;
+                            }
+                        }
+                    }}
+                    onExportCanvasVideos={async (nodeIds, productName) => {
+                        const ready = nodeIds
+                            .map((id) => nodesRef.current.find((n) => n.id === id))
+                            .filter((n): n is CanvasNodeData => Boolean(n?.metadata?.content));
+                        if (!ready.length) {
+                            message.warning("还没有已生成的视频分镜可导出");
+                            return;
+                        }
+                        ready.forEach((node, idx) => {
+                            const url = node.metadata?.content || "";
+                            if (!url) return;
+                            const a = document.createElement("a");
+                            a.href = url;
+                            const safeName = (productName || "ecom").replace(/[\\/:*?"<>|]/g, "_");
+                            a.download = `${safeName}_S0${idx + 1}.mp4`;
+                            document.body.appendChild(a);
+                            a.click();
+                            document.body.removeChild(a);
+                        });
+                        message.success(`已触发下载 ${ready.length} 段干净分镜视频，可直接拖入剪映剪辑`);
                     }}
                     onDeployToCanvas={(projectState) => {
                         const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
                         const videoSpec = nodeSizeFromRatio(projectState.aspectRatio || "9:16", NODE_DEFAULT_SIZE[CanvasNodeType.Video].width, NODE_DEFAULT_SIZE[CanvasNodeType.Video].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
                         const imgSpec = nodeSizeFromRatio(projectState.aspectRatio || "9:16", NODE_DEFAULT_SIZE[CanvasNodeType.Image].width, NODE_DEFAULT_SIZE[CanvasNodeType.Image].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Image];
-                        const baseX = center.x - videoSpec.width;
-                        const baseY = center.y - videoSpec.height / 2;
+                        const textSpec = NODE_DEFAULT_SIZE[CanvasNodeType.Text];
+                        const wfGroupId = projectState.workflowGroupId || `ecom-wf-${nanoid(8)}`;
+                        const existingGroup = projectState.canvasGroupId ? nodesRef.current.find((n) => n.id === projectState.canvasGroupId && n.type === CanvasNodeType.Group) : undefined;
+                        const groupNodeId = existingGroup ? existingGroup.id : `group-ecom-${Date.now()}-${nanoid(4)}`;
+
+                        const useAiKeyframes = Boolean(projectState.useAiKeyframes);
+                        const col1W = Math.max(imgSpec.width, 320);
+                        const textW = Math.max(textSpec.width, 280);
+                        const colGap = 100;
+                        const rowGap = Math.max(videoSpec.height, imgSpec.height, 260) + 96;
+                        const colKfPromptOffset = col1W + colGap;
+                        const colKfImgOffset = colKfPromptOffset + textW + colGap;
+                        const colVidPromptOffset = useAiKeyframes ? colKfImgOffset + imgSpec.width + colGap : col1W + colGap;
+                        const colVidOffset = colVidPromptOffset + textW + colGap;
+                        const totalBlockWidth = colVidOffset + videoSpec.width;
+                        const totalBlockHeight = Math.max(
+                            projectState.shots.length * rowGap,
+                            projectState.images.length * (imgSpec.height + 50) + 280,
+                        );
+
+                        // 零重叠定位：若视口中心附近已有其他节点，自动排到现有画布最右侧空白区，绝不压在旧节点上
+                        const unrelatedNodes = nodesRef.current.filter((n) => n.id !== groupNodeId && n.metadata?.workflowGroupId !== wfGroupId);
+                        let originX = existingGroup ? existingGroup.position.x + 28 : center.x - totalBlockWidth / 2;
+                        let originY = existingGroup ? existingGroup.position.y + 56 : center.y - totalBlockHeight / 2;
+                        if (!existingGroup && unrelatedNodes.length > 0) {
+                            const pad = 160;
+                            const overlaps = unrelatedNodes.some(
+                                (n) =>
+                                    originX < n.position.x + n.width + pad &&
+                                    originX + totalBlockWidth + pad > n.position.x &&
+                                    originY < n.position.y + n.height + pad &&
+                                    originY + totalBlockHeight + pad > n.position.y,
+                            );
+                            if (overlaps) {
+                                const b = nodeBounds(unrelatedNodes);
+                                originX = b.right + 220;
+                                originY = b.top + 56;
+                            }
+                        }
 
                         const newNodes: CanvasNodeData[] = [];
                         const newConns: CanvasConnection[] = [];
+                        const removeConnPairs = new Set<string>();
                         const imageNodeIdByRefId = new Map<string, string>();
                         let createdImgIdx = 0;
 
+                        // 第 1 列：在当前 Group 内放独立自包含的商品母图节点（不把旧画布别处的图片扯进来，整组可一键打包移动）
                         const updatedImages = projectState.images.map((img) => {
-                            if (img.sourceNodeId && nodesRef.current.some((n) => n.id === img.sourceNodeId)) {
-                                imageNodeIdByRefId.set(img.id, img.sourceNodeId);
+                            const existingInGroup = img.sourceNodeId
+                                ? nodesRef.current.find((n) => n.id === img.sourceNodeId && n.metadata?.groupId === groupNodeId)
+                                : undefined;
+                            if (existingInGroup) {
+                                imageNodeIdByRefId.set(img.id, existingInGroup.id);
                                 return img;
                             }
-                            const refNodeId = `image-ecom-${Date.now()}-${createdImgIdx}-${Math.random().toString(36).slice(2, 6)}`;
+                            const refNodeId = `image-ecom-master-${Date.now()}-${createdImgIdx}-${nanoid(4)}`;
                             newNodes.push({
                                 id: refNodeId,
                                 type: CanvasNodeType.Image,
-                                title: `${img.name || `商品图 ${createdImgIdx + 1}`}`,
-                                position: { x: baseX - imgSpec.width - 110, y: baseY + createdImgIdx * (imgSpec.height + 40) },
+                                title: `商品母图 · ${img.name || `图${createdImgIdx + 1}`}`,
+                                position: { x: originX, y: originY + createdImgIdx * (imgSpec.height + 50) },
                                 width: imgSpec.width,
                                 height: imgSpec.height,
                                 metadata: {
@@ -5273,6 +5515,9 @@ function InfiniteCanvasPage() {
                                     content: img.dataUrl,
                                     storageKey: img.storageKey,
                                     size: projectState.aspectRatio,
+                                    groupId: groupNodeId,
+                                    workflowGroupId: wfGroupId,
+                                    ecommerceRole: "product_master",
                                 },
                             });
                             imageNodeIdByRefId.set(img.id, refNodeId);
@@ -5280,80 +5525,274 @@ function InfiniteCanvasPage() {
                             return { ...img, sourceNodeId: refNodeId };
                         });
 
+                        let bibleNodeId = projectState.bibleNodeId && nodesRef.current.some((n) => n.id === projectState.bibleNodeId) ? projectState.bibleNodeId : "";
+                        const bibleContent = [
+                            projectState.productAnalysis?.visualBible ? `【全片统一视觉锚点】\n${projectState.productAnalysis.visualBible}` : "",
+                            projectState.productAnalysis?.category ? `【产品硬结构】${projectState.productAnalysis.category}` : "",
+                            projectState.productAnalysis?.targetUserAndScenario ? `【使用场景】${projectState.productAnalysis.targetUserAndScenario}` : "",
+                        ]
+                            .filter(Boolean)
+                            .join("\n\n");
+                        if (bibleContent) {
+                            if (bibleNodeId) {
+                                setNodes((prev) =>
+                                    prev.map((n) =>
+                                        n.id === bibleNodeId
+                                            ? { ...n, metadata: { ...n.metadata, content: bibleContent, groupId: groupNodeId, workflowGroupId: wfGroupId, ecommerceRole: "visual_bible" } }
+                                            : n,
+                                    ),
+                                );
+                            } else {
+                                bibleNodeId = `text-ecom-bible-${Date.now()}-${nanoid(4)}`;
+                                newNodes.push({
+                                    id: bibleNodeId,
+                                    type: CanvasNodeType.Text,
+                                    title: `全片视觉锚点 · ${projectState.productName || "带货商品"}`,
+                                    position: { x: originX, y: originY + Math.max(1, createdImgIdx) * (imgSpec.height + 50) + 24 },
+                                    width: col1W,
+                                    height: Math.max(textSpec.height, 240),
+                                    metadata: {
+                                        status: NODE_STATUS_SUCCESS,
+                                        content: bibleContent,
+                                        groupId: groupNodeId,
+                                        workflowGroupId: wfGroupId,
+                                        ecommerceRole: "visual_bible",
+                                        remark: "修改本卡全局影响所有分镜",
+                                    },
+                                });
+                            }
+                        }
+
+                        // 默认 3 列（商品母图+锚点 → 视频提示词 → S01→S02 尾帧串联视频，不强行 AI 重画产品防变形）；勾选「先出 AI 首帧图」时才加中间列
+                        const colKfPromptX = originX + colKfPromptOffset;
+                        const colKfImgX = originX + colKfImgOffset;
+                        const colVidPromptX = originX + colVidPromptOffset;
+                        const colVidX = originX + colVidOffset;
+
                         let prevVideoNodeId = "";
                         const updatedShots = projectState.shots.map((shot, idx) => {
-                            const existingNode = shot.canvasNodeId ? nodesRef.current.find((n) => n.id === shot.canvasNodeId) : undefined;
-                            const vidId = existingNode ? existingNode.id : `video-ecom-shot-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
-                            if (!existingNode) {
-                                const roleLabel = shot.role ? SHOT_ROLE_META[shot.role]?.label : "";
-                                const bibleText = projectState.productAnalysis?.visualBible?.trim();
-                                const nodePrompt = bibleText && !shot.visualPrompt.includes(bibleText)
-                                    ? `【全片视觉锚点】${bibleText}\n${shot.visualPrompt}`
-                                    : shot.visualPrompt;
-                                let kfNodeId = "";
-                                if (shot.keyframeUrl) {
-                                    kfNodeId = `image-ecom-kf-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+                            const y = originY + idx * rowGap;
+                            const roleLabel = shot.role ? SHOT_ROLE_META[shot.role]?.label : "";
+                            const refNodeId = imageNodeIdByRefId.get(shot.refImageId) || imageNodeIdByRefId.values().next().value;
+                            const kfPromptText = (shot.keyframePrompt || "").trim() || `静态首帧构图：${shot.visualPrompt}，产品完整入画不变形，单画面无拼图无文字水印`;
+
+                            let kfPromptNodeId = "";
+                            let kfNodeId = "";
+                            if (useAiKeyframes) {
+                                // 可选列：首帧定妆图提示词 Text 节点
+                                kfPromptNodeId = shot.keyframePromptNodeId && nodesRef.current.some((n) => n.id === shot.keyframePromptNodeId) ? shot.keyframePromptNodeId : "";
+                                if (kfPromptNodeId) {
+                                    setNodes((prev) => prev.map((n) => (n.id === kfPromptNodeId ? { ...n, metadata: { ...n.metadata, content: kfPromptText, groupId: groupNodeId } } : n)));
+                                } else {
+                                    kfPromptNodeId = `text-ecom-kfp-${Date.now()}-${idx}-${nanoid(4)}`;
                                     newNodes.push({
-                                        id: kfNodeId,
-                                        type: CanvasNodeType.Image,
-                                        title: `第${idx + 1}镜首帧定妆图`,
-                                        position: { x: baseX + idx * (videoSpec.width + 110), y: baseY - imgSpec.height - 50 },
-                                        width: imgSpec.width,
-                                        height: imgSpec.height,
+                                        id: kfPromptNodeId,
+                                        type: CanvasNodeType.Text,
+                                        title: `S0${idx + 1} 首帧提示词 · ${roleLabel || "分镜"}`,
+                                        position: { x: colKfPromptX, y },
+                                        width: textW,
+                                        height: Math.min(textSpec.height, 210),
                                         metadata: {
                                             status: NODE_STATUS_SUCCESS,
-                                            content: shot.keyframeUrl,
-                                            storageKey: shot.keyframeStorageKey,
-                                            size: projectState.aspectRatio,
+                                            content: kfPromptText,
+                                            groupId: groupNodeId,
+                                            workflowGroupId: wfGroupId,
+                                            ecommerceRole: "keyframe_prompt",
                                         },
                                     });
                                 }
+
+                                // 可选列：首帧定妆图 Image 节点
+                                kfNodeId = shot.keyframeNodeId && nodesRef.current.some((n) => n.id === shot.keyframeNodeId) ? shot.keyframeNodeId : "";
+                                if (!kfNodeId) {
+                                    kfNodeId = `image-ecom-kf-${Date.now()}-${idx}-${nanoid(4)}`;
+                                    newNodes.push({
+                                        id: kfNodeId,
+                                        type: CanvasNodeType.Image,
+                                        title: `S0${idx + 1} 首帧定妆图 · ${roleLabel || "分镜"}`,
+                                        position: { x: colKfImgX, y },
+                                        width: imgSpec.width,
+                                        height: imgSpec.height,
+                                        metadata: {
+                                            status: shot.keyframeUrl ? NODE_STATUS_SUCCESS : NODE_STATUS_IDLE,
+                                            ...(shot.keyframeUrl ? { content: shot.keyframeUrl, storageKey: shot.keyframeStorageKey } : {}),
+                                            model: effectiveConfig.imageModel || effectiveConfig.model,
+                                            size: computeMediaSize("2k", projectState.aspectRatio),
+                                            quality: effectiveConfig.quality && effectiveConfig.quality !== "auto" ? effectiveConfig.quality : "high",
+                                            count: 1,
+                                            prompt: kfPromptText,
+                                            groupId: groupNodeId,
+                                            workflowGroupId: wfGroupId,
+                                            ecommerceRole: "keyframe_image",
+                                            remark: "可选：先出图核对产品外观与色温一致",
+                                        },
+                                    });
+                                    newConns.push({ id: nanoid(), fromNodeId: kfPromptNodeId, toNodeId: kfNodeId });
+                                    if (refNodeId) newConns.push({ id: nanoid(), fromNodeId: refNodeId, toNodeId: kfNodeId });
+                                    if (bibleNodeId) newConns.push({ id: nanoid(), fromNodeId: bibleNodeId, toNodeId: kfNodeId });
+                                }
+                            }
+
+                            // 视频动作提示词 Text 节点
+                            let vidPromptNodeId = shot.videoPromptNodeId && nodesRef.current.some((n) => n.id === shot.videoPromptNodeId) ? shot.videoPromptNodeId : "";
+                            if (vidPromptNodeId) {
+                                setNodes((prev) => prev.map((n) => (n.id === vidPromptNodeId ? { ...n, metadata: { ...n.metadata, content: shot.visualPrompt, groupId: groupNodeId } } : n)));
+                            } else {
+                                vidPromptNodeId = `text-ecom-vp-${Date.now()}-${idx}-${nanoid(4)}`;
+                                newNodes.push({
+                                    id: vidPromptNodeId,
+                                    type: CanvasNodeType.Text,
+                                    title: `S0${idx + 1} 视频提示词 · ${shot.duration}s`,
+                                    position: { x: colVidPromptX, y },
+                                    width: textW,
+                                    height: Math.min(textSpec.height, 210),
+                                    metadata: {
+                                        status: NODE_STATUS_SUCCESS,
+                                        content: shot.visualPrompt,
+                                        groupId: groupNodeId,
+                                        workflowGroupId: wfGroupId,
+                                        ecommerceRole: "video_prompt",
+                                        remark: shot.voiceover ? `剪辑口播参考：${shot.voiceover}` : undefined,
+                                    },
+                                });
+                            }
+
+                            // 分镜视频 Video 节点：同场景勾选「尾帧接力」才连上一镜并开「尾帧+原图叠加」；跨场景直接用对应真实单图直起，全片共享同一 Muse 线程保色温
+                            const existingVid = shot.canvasNodeId ? nodesRef.current.find((n) => n.id === shot.canvasNodeId) : undefined;
+                            const vidId = existingVid ? existingVid.id : `video-ecom-shot-${Date.now()}-${idx}-${nanoid(4)}`;
+                            const desiredContinuity = idx > 0 && shot.sameSceneAsPrev ? ("both" as const) : ("ref-only" as const);
+                            const modeBadge = desiredContinuity === "both" ? `尾帧接力 S0${idx}` : "真图直起";
+                            const vidRemark = shot.voiceover
+                                ? `${modeBadge} · 口播参考(${shot.duration}s)：${shot.voiceover}`
+                                : `${modeBadge} · 第${idx + 1}镜 ${shot.duration}s`;
+                            if (!existingVid) {
                                 newNodes.push({
                                     id: vidId,
                                     type: CanvasNodeType.Video,
-                                    title: `${projectState.productName || "带货"} · 第${idx + 1}镜${roleLabel ? ` [${roleLabel}]` : ""}`,
-                                    position: { x: baseX + idx * (videoSpec.width + 110), y: baseY },
+                                    title: `S0${idx + 1} [${roleLabel || "分镜"}] · ${shot.duration}s`,
+                                    position: { x: colVidX, y },
                                     width: videoSpec.width,
                                     height: videoSpec.height,
                                     metadata: {
-                                        prompt: nodePrompt,
+                                        prompt: shot.visualPrompt,
                                         status: shot.videoUrl ? NODE_STATUS_SUCCESS : NODE_STATUS_IDLE,
                                         ...(shot.videoUrl ? { content: shot.videoUrl, storageKey: shot.videoStorageKey } : {}),
                                         model: effectiveConfig.videoModel || "muse-video",
                                         size: projectState.aspectRatio,
-                                        seconds: String(Math.min(10, Math.max(3, shot.duration || 5))),
+                                        seconds: String(Math.min(10, Math.max(3, shot.duration || 6))),
                                         vquality: effectiveConfig.vquality || "720p",
                                         fps: effectiveConfig.videoFps || "30",
                                         generateAudio: "off",
                                         watermark: effectiveConfig.videoWatermark || "off",
                                         videoMode: "frames_strict",
-                                        continuityMode: idx > 0 && shot.sameSceneAsPrev ? "both" : "ref-only",
-                                        remark: `第${idx + 1}镜（${shot.duration}s）｜口播：${shot.voiceover.slice(0, 28)}`,
+                                        continuityMode: desiredContinuity,
+                                        groupId: groupNodeId,
+                                        workflowGroupId: wfGroupId,
+                                        ecommerceRole: "video_shot",
+                                        remark: vidRemark,
                                     },
                                 });
-                                if (kfNodeId) {
-                                    newConns.push({ id: nanoid(), fromNodeId: kfNodeId, toNodeId: vidId });
-                                }
-                                const refNodeId = imageNodeIdByRefId.get(shot.refImageId);
+                                if (kfNodeId) newConns.push({ id: nanoid(), fromNodeId: kfNodeId, toNodeId: vidId });
+                                newConns.push({ id: nanoid(), fromNodeId: vidPromptNodeId, toNodeId: vidId });
+                                if (refNodeId) newConns.push({ id: nanoid(), fromNodeId: refNodeId, toNodeId: vidId });
+                                if (bibleNodeId) newConns.push({ id: nanoid(), fromNodeId: bibleNodeId, toNodeId: vidId });
+                            } else {
+                                setNodes((prev) =>
+                                    prev.map((n) =>
+                                        n.id === vidId
+                                            ? {
+                                                  ...n,
+                                                  metadata: {
+                                                      ...n.metadata,
+                                                      prompt: shot.visualPrompt,
+                                                      seconds: String(Math.min(10, Math.max(3, shot.duration || 6))),
+                                                      continuityMode: desiredContinuity,
+                                                      remark: vidRemark,
+                                                      groupId: groupNodeId,
+                                                  },
+                                              }
+                                            : n,
+                                    ),
+                                );
+                                // 同步换图：用户在策划台改了本镜选用的商品原图后，同步切换连线
                                 if (refNodeId) {
-                                    newConns.push({ id: nanoid(), fromNodeId: refNodeId, toNodeId: vidId });
+                                    for (const otherRefNodeId of imageNodeIdByRefId.values()) {
+                                        if (otherRefNodeId !== refNodeId) {
+                                            removeConnPairs.add(`${otherRefNodeId}->${vidId}`);
+                                        }
+                                    }
+                                    const hasRefLink =
+                                        connectionsRef.current.some((c) => c.fromNodeId === refNodeId && c.toNodeId === vidId) ||
+                                        newConns.some((c) => c.fromNodeId === refNodeId && c.toNodeId === vidId);
+                                    if (!hasRefLink) {
+                                        newConns.push({ id: nanoid(), fromNodeId: refNodeId, toNodeId: vidId });
+                                    }
                                 }
-                                if (idx > 0 && shot.sameSceneAsPrev && prevVideoNodeId) {
-                                    newConns.push({ id: nanoid(), fromNodeId: prevVideoNodeId, toNodeId: vidId });
+                            }
+                            if (idx > 0 && prevVideoNodeId) {
+                                if (shot.sameSceneAsPrev) {
+                                    const hasLink =
+                                        connectionsRef.current.some((c) => c.fromNodeId === prevVideoNodeId && c.toNodeId === vidId) ||
+                                        newConns.some((c) => c.fromNodeId === prevVideoNodeId && c.toNodeId === vidId);
+                                    if (!hasLink) {
+                                        newConns.push({ id: nanoid(), fromNodeId: prevVideoNodeId, toNodeId: vidId });
+                                    }
+                                } else {
+                                    removeConnPairs.add(`${prevVideoNodeId}->${vidId}`);
                                 }
                             }
                             prevVideoNodeId = vidId;
-                            return { ...shot, canvasNodeId: vidId };
+                            return {
+                                ...shot,
+                                keyframePromptNodeId: kfPromptNodeId || undefined,
+                                keyframeNodeId: kfNodeId || undefined,
+                                videoPromptNodeId: vidPromptNodeId,
+                                canvasNodeId: vidId,
+                            };
                         });
 
-                        if (newNodes.length) setNodes((prev) => [...prev, ...newNodes]);
-                        if (newConns.length) setConnections((prev) => [...prev, ...newConns]);
-                        const firstVidId = updatedShots[0]?.canvasNodeId;
-                        if (firstVidId) {
-                            setSelectedNodeIds(new Set([firstVidId]));
-                            setDialogNodeId(firstVidId);
+                        // 打包进同一个原生 Group 分组容器，可直接拖动标题栏整组移动，并自动缩放居中到新分组
+                        const existingMembers = nodesRef.current.filter((n) => n.type !== CanvasNodeType.Group && n.metadata?.groupId === groupNodeId);
+                        const allGroupMembers = [...existingMembers, ...newNodes];
+                        const wrapRect = allGroupMembers.length ? getGroupWrapRect(allGroupMembers) : null;
+                        let targetGroupForFocus: CanvasNodeData | undefined = existingGroup;
+                        if (wrapRect) {
+                            if (existingGroup) {
+                                targetGroupForFocus = { ...existingGroup, position: { x: wrapRect.x, y: wrapRect.y }, width: wrapRect.width, height: wrapRect.height };
+                                setNodes((prev) => [
+                                    ...prev.map((n) => (n.id === groupNodeId ? targetGroupForFocus! : n)),
+                                    ...newNodes,
+                                ]);
+                            } else {
+                                const groupNode: CanvasNodeData = {
+                                    id: groupNodeId,
+                                    type: CanvasNodeType.Group,
+                                    title: `带货工作流 · ${projectState.productName || "未命名商品"}（拖动可整组移动）`,
+                                    position: { x: wrapRect.x, y: wrapRect.y },
+                                    width: wrapRect.width,
+                                    height: wrapRect.height,
+                                    metadata: { status: NODE_STATUS_SUCCESS, workflowGroupId: wfGroupId },
+                                };
+                                targetGroupForFocus = groupNode;
+                                setNodes((prev) => [...prev, groupNode, ...newNodes]);
+                            }
+                        } else if (newNodes.length) {
+                            setNodes((prev) => [...prev, ...newNodes]);
                         }
-                        return { ...projectState, images: updatedImages, shots: updatedShots };
+                        if (newConns.length || removeConnPairs.size) {
+                            setConnections((prev) => [
+                                ...prev.filter((c) => !removeConnPairs.has(`${c.fromNodeId}->${c.toNodeId}`)),
+                                ...newConns,
+                            ]);
+                        }
+                        if (targetGroupForFocus) {
+                            setSelectedNodeIds(new Set([groupNodeId]));
+                            // 视口自动聚焦到新打包的工作流分组（为右侧 600px 抽屉留出空间）
+                            const usableWidth = Math.max(400, size.width - 620);
+                            const vp = focusViewportForNode(targetGroupForFocus, { width: usableWidth, height: size.height });
+                            setViewport(vp);
+                        }
+                        return { ...projectState, workflowGroupId: wfGroupId, canvasGroupId: groupNodeId, bibleNodeId, images: updatedImages, shots: updatedShots };
                     }}
                     onComplete={async ({ title, videoUrl, videoBlob, aspectRatio, projectState, editingNodeId }) => {
                         const stored = await storeGeneratedVideo({ blob: videoBlob, url: videoUrl, mimeType: "video/mp4" });

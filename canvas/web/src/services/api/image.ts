@@ -440,6 +440,7 @@ function consumeResponseStreamBlock(block: string, state: ResponseStreamState, o
     const type = stringValue(event.type);
     const errorMessage = responseErrorMessage(event);
     if (errorMessage) state.error = errorMessage;
+    else if (type === "response.failed") state.error = apiText("requestFailed");
     if (type === "response.output_text.delta" && typeof event.delta === "string") {
         state.text += event.delta;
         onDelta?.(state.text);
@@ -839,16 +840,42 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
     }
 }
 
+async function hydrateMessageImages(messages: AiTextMessage[], options?: RequestOptions): Promise<AiTextMessage[]> {
+    return Promise.all(
+        messages.map(async (message) => {
+            if (!Array.isArray(message.content)) return message;
+            const hydratedParts = await Promise.all(
+                message.content.map(async (part) => {
+                    if (part.type !== "image_url") return part;
+                    const rawUrl = part.image_url?.url || "";
+                    if (!rawUrl || rawUrl.startsWith("data:")) return part;
+                    if (rawUrl.startsWith("blob:") || rawUrl.startsWith("/")) {
+                        try {
+                            const dataUrl = await imageToDataUrl({ dataUrl: rawUrl }, options);
+                            if (dataUrl) return { type: "image_url" as const, image_url: { url: dataUrl } };
+                        } catch {
+                            return part;
+                        }
+                    }
+                    return part;
+                }),
+            );
+            return { ...message, content: hydratedParts };
+        }),
+    );
+}
+
 export async function requestImageQuestion(config: AiConfig, messages: AiTextMessage[], onDelta: (text: string) => void, options?: RequestOptions) {
     const requestConfig = resolveModelRequestConfig(config, config.model || config.textModel);
     const script = resolveModelScript(config, config.model || config.textModel);
+    const hydratedMessages = await hydrateMessageImages(messages, options);
     if (script) {
         try {
             const answer = await runModelPlugin<string>({
                 capability: "text",
                 script,
                 config: requestConfig,
-                messages: withSystemMessage(requestConfig, messages),
+                messages: withSystemMessage(requestConfig, hydratedMessages),
                 signal: options?.signal,
                 onDelta,
             });
@@ -861,13 +888,13 @@ export async function requestImageQuestion(config: AiConfig, messages: AiTextMes
     }
     try {
         if (requestConfig.apiFormat === "gemini") {
-            const answer = (await requestGeminiStreamingResponse(requestConfig, toGeminiBody(requestConfig, messages), onDelta, options)).content || apiText("noContent");
+            const answer = (await requestGeminiStreamingResponse(requestConfig, toGeminiBody(requestConfig, hydratedMessages), onDelta, options)).content || apiText("noContent");
             if (answer === apiText("noContent")) onDelta(answer);
             return answer;
         }
         const answer = (await requestStreamingResponse(requestConfig, {
             model: requestConfig.model,
-            input: toResponseInput(withSystemMessage(requestConfig, messages)),
+            input: toResponseInput(withSystemMessage(requestConfig, hydratedMessages)),
             ...(requestConfig.reasoningEffort === "auto" ? {} : { reasoning: { effort: requestConfig.reasoningEffort } }),
         }, onDelta, options)).content || apiText("noContent");
         if (answer === apiText("noContent")) onDelta(answer);

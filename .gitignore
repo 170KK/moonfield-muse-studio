@@ -1,14 +1,22 @@
 # Secrets & Local Config
 .env
-.env.local
+.env.*
+!.env.example
 *.key
 *.pem
 
-# Runtime Data & User Profiles
+# Runtime Data, Cookies & User Profiles
 data/
 pool/data/
+accounts.json
+tasks.json
+ecommerce_jobs.json
+network_settings.json
+canvas-agent.json
 *.log
 pids.json
+*.lnk
+*.tsbuildinfo
 
 # Python
 .venv/

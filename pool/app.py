@@ -435,7 +435,8 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
 
 
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
-                     timeout: int, account_id: str | None):
+                     timeout: int, account_id: str | None,
+                     reference_images: list[str] | None = None):
     """Acquire a generation slot before the account lease; release both after cleanup."""
     import queue
     q = queue.Queue(maxsize=100)
@@ -499,7 +500,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     engine.start()
                     for chunk in engine.chat_stream(
                         cur_cookies, prompt, cur_exp, timeout,
-                        account_id=cur_id, stop_event=stop_event
+                        account_id=cur_id, stop_event=stop_event,
+                        reference_images=reference_images,
                     ):
                         yielded = True
                         if not _put(("data", chunk)) or stop_event.is_set():
@@ -859,12 +861,45 @@ def _content_text(content) -> str:
                 t = item.get("type")
                 if t in (None, "text", "input_text", "output_text"):
                     parts.append(str(item.get("text") or ""))
-                elif t == "image_url":
+                elif t in ("image_url", "input_image"):
                     parts.append("[图片]")
             elif isinstance(item, str):
                 parts.append(item)
         return "\n".join(p for p in parts if p)
     return str(content)
+
+
+def _extract_chat_images(messages: list[ChatMessage]) -> list[str]:
+    """从 Chat Completions / Responses API 多模态消息中提取参考图（支持 image_url 与 input_image）。"""
+    refs: list[str] = []
+    seen: set[str] = set()
+    for m in messages:
+        content = m.content
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") not in ("image_url", "input_image"):
+                continue
+            raw = item.get("image_url")
+            if isinstance(raw, dict):
+                url = str(raw.get("url") or "").strip()
+            elif isinstance(raw, str):
+                url = raw.strip()
+            else:
+                url = ""
+            if not url:
+                continue
+            if url.startswith("blob:"):
+                log.warning("对话接口跳过无法读取的浏览器 blob: 图片地址（需由前端转为 data URL）")
+                continue
+            if url not in seen:
+                seen.add(url)
+                refs.append(url)
+                if len(refs) >= MAX_REFERENCE_IMAGES:
+                    return refs
+    return refs
 
 
 def build_chat_prompt(messages: list[ChatMessage]) -> str:
@@ -1092,9 +1127,9 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     parts = []
     if is_vertical:
         if has_ref:
-            parts.append(f"{reference_instruction}：生成一个严格9:16竖屏手机满屏的动态{gen_word}（9:16 vertical portrait video，720x1280，高大于宽的手机全屏竖版画面，严禁生成横屏或黑边，时长严格为 {dur} 秒）：{user_prompt}")
+            parts.append(f"{reference_instruction}：生成一个严格9:16竖屏手机满屏的动态{gen_word}（9:16 native full-bleed vertical portrait video，720x1280，高大于宽的原生竖屏满屏构图，上下空间自然延展真实台面与背景，严禁生成横屏、上下黑边、上下模糊填充边或画中画，严禁凭空添加任何品牌文字或Logo，时长严格为 {dur} 秒）：{user_prompt}")
         else:
-            parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个严格9:16竖屏手机满屏视频（9:16 vertical portrait video，720x1280，高大于宽的手机全屏竖版画面，严禁生成横屏或带有左右黑边，保持垂直构图，时长严格为 {dur} 秒）：{user_prompt}")
+            parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个严格9:16竖屏手机满屏视频（9:16 native full-bleed vertical portrait video，720x1280，高大于宽的手机全屏竖版画面，严禁生成横屏、黑边或上下模糊填充边，保持垂直构图，时长严格为 {dur} 秒）：{user_prompt}")
     elif any(k in ar or k in sz for k in ("16:9", "16/9", "landscape", "横屏", "1280x720", "1920x1080")):
         if has_ref:
             parts.append(f"{reference_instruction}：生成一个16:9宽屏横屏{gen_word}（16:9 widescreen landscape video，时长严格为 {dur} 秒）：{user_prompt}")
@@ -1924,6 +1959,130 @@ async def ecommerce_compose(req: EcommerceComposeRequest, _=Depends(auth)):
     }
 
 
+# ------------------------- 带货视频队列状态机 -------------------------
+from ecommerce_pipeline import EcommerceJobStore, EcommercePipelineRunner
+
+ECOM_JOB_STORE = EcommerceJobStore(os.path.join(CFG.data_dir, "ecommerce_jobs.json"))
+ECOM_PIPELINE = EcommercePipelineRunner(
+    ECOM_JOB_STORE,
+    cfg=CFG,
+    account_pool=ACCOUNT_POOL,
+    engine=engine,
+    account_store=store,
+    media_url_fn=media_url,
+    build_prompt_fn=build_video_prompt,
+    prepare_refs_fn=_prepare_reference_images,
+    reference_kinds_fn=_reference_kinds,
+    bind_proxy_fn=_bind_account_proxy,
+    clear_proxy_fn=_clear_account_proxy,
+    renew_persist_fn=_renew_and_persist,
+    sync_cookies_fn=_sync_cookies,
+)
+
+
+class EcommerceJobShotInput(BaseModel):
+    role: str = "demo"
+    visual_prompt: str
+    voiceover: str = ""
+    ref_image_url: str = ""
+    keyframe_url: str = ""
+    duration: int = 6
+    same_scene_as_prev: bool = False
+
+
+class EcommerceJobCreateRequest(BaseModel):
+    product_name: str
+    aspect_ratio: str = "9:16"
+    voice: str = "xiaoxiao"
+    visual_bible: str = ""
+    transition: str = "cut"
+    bgm_url: str = ""
+    bgm_volume: float = 0.12
+    account_id: str | None = None
+    thread_url: str | None = None
+    shots: list[EcommerceJobShotInput]
+
+
+class EcommerceHumanActionRequest(BaseModel):
+    action: str  # retry | degrade_kenburns | skip
+
+
+@app.post("/v1/ecommerce/jobs")
+def create_ecommerce_job(req: EcommerceJobCreateRequest, _=Depends(auth)):
+    """[Muse Studio] 创建一个带货商品队列任务：任务内同页同线程串行+质检+配音拉齐+合成，产品间并行。"""
+    if not req.shots:
+        raise HTTPException(400, "至少需要 1 个分镜")
+    shots_data = [
+        {
+            "index": i + 1,
+            "role": s.role,
+            "visual_prompt": s.visual_prompt,
+            "voiceover": s.voiceover,
+            "ref_image_url": s.ref_image_url,
+            "keyframe_url": s.keyframe_url,
+            "duration": max(3, min(10, int(s.duration or 6))),
+            "same_scene_as_prev": bool(s.same_scene_as_prev) if i > 0 else False,
+            "status": "pending",
+            "elapsed_sec": 0.0,
+            "qc_records": [],
+            "qc_frames": [],
+        }
+        for i, s in enumerate(req.shots)
+    ]
+    job = ECOM_JOB_STORE.create({
+        "product_name": req.product_name,
+        "aspect_ratio": req.aspect_ratio,
+        "voice": req.voice,
+        "visual_bible": req.visual_bible,
+        "transition": req.transition,
+        "bgm_url": req.bgm_url,
+        "bgm_volume": req.bgm_volume,
+        "account_id": req.account_id or "",
+        "thread_url": req.thread_url or "",
+        "shots": shots_data,
+    })
+    ECOM_PIPELINE.start_job(job["id"])
+    return job
+
+
+@app.get("/v1/ecommerce/jobs")
+def list_ecommerce_jobs(limit: int = 20, _=Depends(auth)):
+    return {"jobs": ECOM_JOB_STORE.list_jobs(limit=limit)}
+
+
+@app.get("/v1/ecommerce/jobs/{job_id}")
+def get_ecommerce_job(job_id: str, _=Depends(auth)):
+    job = ECOM_JOB_STORE.get(job_id)
+    if not job:
+        raise HTTPException(404, "带货任务不存在")
+    return job
+
+
+@app.post("/v1/ecommerce/jobs/{job_id}/resume")
+def resume_ecommerce_job(job_id: str, _=Depends(auth)):
+    """[Muse Studio] 崩溃续跑：从最后一镜已完成处继续执行，绝不整商品重跑。"""
+    job = ECOM_JOB_STORE.get(job_id)
+    if not job:
+        raise HTTPException(404, "带货任务不存在")
+    ECOM_JOB_STORE.mutate(job_id, lambda j: (
+        j.__setitem__("status", "queued"),
+        j.__setitem__("error", ""),
+    ))
+    ECOM_PIPELINE.start_job(job_id)
+    return ECOM_JOB_STORE.get(job_id)
+
+
+@app.post("/v1/ecommerce/jobs/{job_id}/shots/{shot_index}/action")
+def act_on_ecommerce_shot(job_id: str, shot_index: int, req: EcommerceHumanActionRequest, _=Depends(auth)):
+    """[Muse Studio] 质检门人工三选一：retry（再重生）/ degrade_kenburns（原图慢推降级）/ skip（弃镜）。"""
+    try:
+        return ECOM_PIPELINE.handle_human_action(job_id, shot_index, req.action)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"质检处置失败：{exc}") from exc
+
+
 @app.get("/v1/videos/{task_id}/content")
 def get_video_content(task_id: str, _=Depends(auth)):
     """[Muse Studio] OpenAI 兼容：直接下载任务生成的视频文件。"""
@@ -2001,6 +2160,18 @@ async def chat_completions(req: ChatRequest, _=Depends(auth)):
     if not prompt:
         raise HTTPException(400, "messages 为空")
 
+    raw_chat_images = _extract_chat_images(req.messages)
+    ref_images = (
+        await asyncio.to_thread(_prepare_reference_images, raw_chat_images)
+        if raw_chat_images
+        else []
+    )
+    if ref_images:
+        prompt = (
+            f"【已随本条消息附上 {len(ref_images)} 张参考图片，请直接仔细观察附件图片内容并只回复纯文本/严格按要求输出 JSON，严禁调用生图或生视频】\n\n"
+            + prompt
+        )
+
     # 工具调用协议默认不注入 —— 实测 muse.ai 的助手会明确拒绝输出"伪工具调用"，
     # 注入反而污染正常回答；详见 config.py 的 tool_protocol 注释。
     tool_note = build_tools_prompt(req.tools) if CFG.tool_protocol else ""
@@ -2036,7 +2207,10 @@ async def chat_completions(req: ChatRequest, _=Depends(auth)):
                 # 握手建立瞬间立即发送 role: assistant 首包，让下游客户端秒级捕获光标
                 yield _sse(_chat_chunk(cid, created, model, {"role": "assistant"}))
 
-                stream_gen = safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id)
+                stream_gen = safe_chat_stream(
+                    cookies, prompt, expires, timeout, account_id=acc_id,
+                    reference_images=ref_images,
+                )
                 if not tool_note:
                     for chunk in stream_gen:
                         for piece in _pace_text(chunk):
@@ -2098,7 +2272,10 @@ async def chat_completions(req: ChatRequest, _=Depends(auth)):
         return StreamingResponse(sync_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
 
     def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+        return "".join(safe_chat_stream(
+            cookies, prompt, expires, timeout, account_id=acc_id,
+            reference_images=ref_images,
+        ))
 
     try:
         text = await asyncio.to_thread(run)
@@ -2147,6 +2324,8 @@ def _responses_messages(req: ResponsesRequest) -> list[ChatMessage]:
                                         content=item.get("content")))
             elif itype == "input_text":
                 msgs.append(ChatMessage(role="user", content=item.get("text")))
+            elif itype == "input_image":
+                msgs.append(ChatMessage(role="user", content=[item]))
             elif itype == "function_call_output":
                 msgs.append(ChatMessage(role="user", content="【工具执行结果】\n"
                                         + str(item.get("output") or "")))
@@ -2162,14 +2341,23 @@ def _sse_event(event: str, data: dict) -> str:
 
 @app.post("/v1/responses")
 async def responses_api(req: ResponsesRequest, _=Depends(auth)):
-    """OpenAI Responses API —— 新版 Codex 默认走这个端点。
-
-    只实现 Codex 实际用到的子集：文本进 → 文本出（含流式事件）。
-    muse.ai 不会返回结构化的 tool_calls，关于工具调用的边界见 README。
-    """
-    prompt = build_chat_prompt(_responses_messages(req))
+    """OpenAI Responses API —— 画布看图分析与新版 Codex 走这个端点。"""
+    msgs = _responses_messages(req)
+    prompt = build_chat_prompt(msgs)
     if not prompt:
         raise HTTPException(400, "input 为空")
+
+    raw_chat_images = _extract_chat_images(msgs)
+    ref_images = (
+        await asyncio.to_thread(_prepare_reference_images, raw_chat_images)
+        if raw_chat_images
+        else []
+    )
+    if ref_images:
+        prompt = (
+            f"【已随本条消息附上 {len(ref_images)} 张参考图片，请直接仔细观察附件图片内容并只回复纯文本/严格按要求输出 JSON，严禁调用生图或生视频】\n\n"
+            + prompt
+        )
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
@@ -2182,16 +2370,21 @@ async def responses_api(req: ResponsesRequest, _=Depends(auth)):
     created = int(time.time())
     acc_id, cookies, expires = acc["id"], acc["cookies"], acc.get("cookies_exp")
 
-    def envelope(status: str, text: str = "") -> dict:
+    def envelope(status: str, text: str = "", error_message: str = "") -> dict:
         done = status == "completed"
-        return {"id": rid, "object": "response", "created_at": created,
-                "status": status, "model": model,
-                "output": [{"type": "message", "id": mid, "role": "assistant",
-                            "status": "completed" if done else "in_progress",
-                            "content": ([{"type": "output_text", "text": text,
-                                          "annotations": []}] if text else [])}],
-                "usage": {"input_tokens": 0, "output_tokens": 0,
-                          "total_tokens": 0}}
+        out = {
+            "id": rid, "object": "response", "created_at": created,
+            "status": status, "model": model,
+            "output": [{"type": "message", "id": mid, "role": "assistant",
+                        "status": "completed" if done else "in_progress",
+                        "content": ([{"type": "output_text", "text": text,
+                                      "annotations": []}] if text else [])}],
+            "usage": {"input_tokens": 0, "output_tokens": 0,
+                      "total_tokens": 0},
+        }
+        if error_message:
+            out["error"] = {"message": error_message, "code": "server_error"}
+        return out
 
     if req.stream:
         def sync_stream():
@@ -2209,7 +2402,10 @@ async def responses_api(req: ResponsesRequest, _=Depends(auth)):
                     "part": {"type": "output_text", "text": "",
                              "annotations": []}})
                 full = ""
-                for chunk in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id):
+                for chunk in safe_chat_stream(
+                    cookies, prompt, expires, timeout, account_id=acc_id,
+                    reference_images=ref_images,
+                ):
                     full += chunk
                     yield _sse_event("response.output_text.delta", {
                         "type": "response.output_text.delta", "item_id": mid,
@@ -2226,15 +2422,26 @@ async def responses_api(req: ResponsesRequest, _=Depends(auth)):
                 yield _sse_event("response.completed", {
                     "type": "response.completed",
                     "response": envelope("completed", full)})
+            except MuseAuthError as exc:
+                store.mark(acc_id, False, str(exc))
+                log.warning("responses 流式认证失败: %s", exc)
+                yield _sse_event("response.failed", {
+                    "type": "response.failed",
+                    "error": {"message": str(exc), "code": "auth_error"},
+                    "response": envelope("failed", error_message=str(exc))})
             except Exception as exc:  # noqa: BLE001
                 log.warning("responses 流式失败: %s", exc)
                 yield _sse_event("response.failed", {
                     "type": "response.failed",
-                    "response": envelope("failed")})
+                    "error": {"message": str(exc), "code": "server_error"},
+                    "response": envelope("failed", error_message=str(exc))})
         return StreamingResponse(sync_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
 
     def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+        return "".join(safe_chat_stream(
+            cookies, prompt, expires, timeout, account_id=acc_id,
+            reference_images=ref_images,
+        ))
 
     try:
         text = await asyncio.to_thread(run)
@@ -2353,12 +2560,37 @@ def _resolve_visible_browser() -> str:
 
 
 def _spawn_desktop_chrome(args: list[str], debug_port: int = 0):
-    """在 Windows 桌面上可靠弹出可见浏览器窗口（直接 Popen + SW_SHOWNORMAL 为主，ShellExecute 兜底，并校验 CDP 端口）。"""
+    """在 Windows 桌面上可靠弹出可见浏览器窗口（优先通过 Explorer ShellExecute 在用户桌面弹出前台窗口，Popen 兜底，并校验 CDP 端口）。"""
     import subprocess
     if os.name == "nt":
+        # 优先使用 Explorer Shell.Application.ShellExecute：即使后端 uvicorn 跑在后台/守护进程里，也能在用户交互桌面直接弹出可见前台窗口
+        try:
+            exe_ps = args[0].replace("'", "''")
+            arg_ps = subprocess.list2cmdline(args[1:]).replace("'", "''")
+            ps_cmd = (
+                "$s = New-Object -ComObject Shell.Application; "
+                f"$s.ShellExecute('{exe_ps}', '{arg_ps}', '', 'open', 1)"
+            )
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=6,
+            )
+            if debug_port:
+                for _ in range(30):
+                    if _is_cdp_port_alive(debug_port):
+                        return None
+                    time.sleep(0.15)
+            else:
+                return None
+        except Exception:
+            pass
+
+        # Fallback: 直接 Popen + SW_SHOWNORMAL
         si = subprocess.STARTUPINFO()
         si.dwFlags = subprocess.STARTF_USESHOWWINDOW
-        si.wShowWindow = 1  # SW_SHOWNORMAL: force visible even when parent python runs hidden
+        si.wShowWindow = 1  # SW_SHOWNORMAL
         creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "DETACHED_PROCESS", 0)
         try:
             proc = subprocess.Popen(
@@ -2381,28 +2613,6 @@ def _spawn_desktop_chrome(args: list[str], debug_port: int = 0):
                 time.sleep(0.3)
                 if proc.poll() is None:
                     return proc
-        except Exception:
-            pass
-
-        # Fallback: Windows Explorer Shell COM (using single-quoted PS strings to avoid $ expansion)
-        try:
-            exe_ps = args[0].replace("'", "''")
-            arg_ps = subprocess.list2cmdline(args[1:]).replace("'", "''")
-            ps_cmd = (
-                "$s = New-Object -ComObject Shell.Application; "
-                f"$s.ShellExecute('{exe_ps}', '{arg_ps}', '', 'open', 1)"
-            )
-            subprocess.run(
-                ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=6,
-            )
-            if debug_port:
-                for _ in range(25):
-                    if _is_cdp_port_alive(debug_port):
-                        return None
-                    time.sleep(0.12)
         except Exception:
             pass
         if debug_port and not _is_cdp_port_alive(debug_port):
