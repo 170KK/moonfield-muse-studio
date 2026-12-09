@@ -405,7 +405,7 @@ ${imageListDesc || "（暂无图片）"}
               ? "outro"
               : fallbackRoles[Math.min(idx, fallbackRoles.length - 1)];
         const defaultDur = role === "demo" ? 8 : role === "proof" ? 6 : role === "scene" ? 5 : 5;
-        const dur = Math.max(3, Math.min(10, Math.round(Number(row.duration) || defaultDur)));
+        const dur = Math.max(3, Math.min(60, Math.round(Number(row.duration) || defaultDur)));
         const vp = String(row.visualPrompt || "").trim();
         const kfp = String(row.keyframePrompt || "").trim() || (vp ? `静态首帧构图：${vp}，产品完整入画不变形，单画面无拼图无文字水印` : "");
         return {

@@ -1084,20 +1084,24 @@ class MuseEngine:
         "  seen.add(el);"
         "  if(el.closest('form, [class*=\"user-bubble\"], [data-testid*=\"user-message\"]')) return;"
         "  var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);"
+        "  var aud = el.querySelector('audio') || (el.tagName === 'AUDIO' ? el : null);"
         "  var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);"
         "  var isVid = (tid || '').includes('video') || !!v;"
-        "  var primary = isVid ? (v || img) : (img || v);"
+        "  var isAud = !isVid && ((tid || '').includes('audio') || !!aud);"
+        "  var primary = isVid ? (v || img) : isAud ? aud : (img || v || aud);"
         "  var src = primary ? (primary.currentSrc || primary.src || '') : '';"
         "  var afterLastUser = !lastUser || !!(lastUser.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);"
         "  if(src && !seen.has(src)){"
         "    seen.add(src);"
         "    list.push({"
-        "      tid: tid || el.getAttribute('data-testid') || (isVid ? 'video' : 'image'),"
+        "      tid: tid || el.getAttribute('data-testid') || (isVid ? 'video' : isAud ? 'audio' : 'image'),"
         "      hasVideo: !!v,"
+        "      hasAudio: !!aud,"
         "      hasImg: !!img,"
         "      afterLastUser: afterLastUser,"
         "      src: src,"
         "      vSrc: v ? (v.currentSrc || v.src || '') : '',"
+        "      aSrc: aud ? (aud.currentSrc || aud.src || '') : '',"
         "      iSrc: img ? (img.currentSrc || img.src || '') : '',"
         "      w: primary ? (primary.videoWidth || primary.naturalWidth || 0) : 0,"
         "      h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0"
@@ -1105,9 +1109,9 @@ class MuseEngine:
         "  }"
         "}"
         "document.querySelectorAll('[data-testid^=\"hatch-chat-attachment-presentation-\"]').forEach(function(a){ addEl(a, a.getAttribute('data-testid')); });"
-        "document.querySelectorAll('div[class*=\"hatch-agent-bubble-bg\"] img, div[class*=\"hatch-agent-bubble-bg\"] video').forEach(function(m){"
+        "document.querySelectorAll('div[class*=\"hatch-agent-bubble-bg\"] img, div[class*=\"hatch-agent-bubble-bg\"] video, div[class*=\"hatch-agent-bubble-bg\"] audio, main audio').forEach(function(m){"
         "  var s = m.currentSrc || m.src || '';"
-        "  if(s && !s.includes('avatar') && !s.includes('emoji')) addEl(m.parentElement || m, 'agent-media');"
+        "  if(s && !s.includes('avatar') && !s.includes('emoji')) addEl(m.parentElement || m, m.tagName === 'AUDIO' ? 'agent-audio' : 'agent-media');"
         "});"
         "return JSON.stringify(list);"
         "})()"
@@ -1334,7 +1338,11 @@ class MuseEngine:
                         or src.endswith((".mp4", ".webm", ".mov"))
                     )
                 else:
-                    is_match = ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
+                    is_match = (
+                        not bool(a.get("hasAudio"))
+                        and not src.endswith((".mp3", ".wav", ".m4a", ".aac", ".ogg", ".opus"))
+                        and (("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov"))))
+                    )
                 if is_match:
                     matching_atts.append(a)
 
@@ -1352,13 +1360,27 @@ class MuseEngine:
                 else:
                     check_src = src
                 if check_src and check_src not in baseline_sources:
-                    if w > 0 and h > 0:
-                        return att
-                    if check_src == stable_src:
-                        stable_n += 1
-                    else:
-                        stable_src, stable_n = check_src, 0
-                    if stable_n >= 1:
+                    ready = (w > 0 and h > 0)
+                    if not ready:
+                        if check_src == stable_src:
+                            stable_n += 1
+                        else:
+                            stable_src, stable_n = check_src, 0
+                        ready = stable_n >= 1
+                    if ready:
+                        # 媒体卡片刚挂上时 Muse 往往仍在继续输出自检/追问气泡，最多宽限 10s 等 Stop 结束以拿全多段回复
+                        t_settle = min(deadline, time.time() + 10.0)
+                        while time.time() < t_settle:
+                            try:
+                                still_running = self.page.js("""!!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
+                                    || document.querySelector('button[aria-label*="Stop" i]')
+                                    || document.querySelector('button[aria-label*="停止"]'))""")
+                            except Exception:
+                                still_running = False
+                            if not still_running:
+                                time.sleep(0.4)
+                                break
+                            time.sleep(0.5)
                         return att
             elapsed = time.time() - t_start
             cur_cnt = base_agent_cnt
@@ -1398,16 +1420,30 @@ class MuseEngine:
                 previous_state = state
 
             is_new_agent_reply = (cur_cnt > base_agent_cnt or (is_followup and bool(cur_txt) and cur_txt != base_agent_txt)) and (not is_followup or cur_txt != base_agent_txt)
+            has_pending_card_now = expect == "video" and any(
+                (not is_followup or a.get("afterLastUser"))
+                and ("video" in (a.get("tid") or "").lower())
+                and ((a.get("vSrc") or a.get("src") or "") not in baseline_sources)
+                for a in atts
+            )
             if on_progress:
-                milestone = 25 if seen_stop else 20
-                if is_new_agent_reply:
-                    milestone = 40
+                milestone = 20
+                stage_msg = "已提交指令，等待 Muse 响应..."
+                if seen_stop:
+                    milestone = 30
+                    stage_msg = "Muse 已接单，正在云端规划与渲染画面..." if expect == "video" else "Muse 正在绘制图片..."
+                if is_new_agent_reply or has_pending_card_now:
+                    milestone = 45
+                    stage_msg = "Muse 正在云端渲染/分段合成视频画面，后台持续干活中..." if expect == "video" else "Muse 正在输出高清图像..."
+                if expect == "video" and elapsed > 60.0 and (has_stop or is_new_agent_reply or has_pending_card_now):
+                    milestone = 62
+                    stage_msg = "长视频云端分段合成较耗时，后台仍在正常渲染，请耐心等待..."
+                if expect == "video" and elapsed > 150.0 and (has_stop or is_new_agent_reply or has_pending_card_now):
+                    milestone = 75
+                    stage_msg = "大规格视频正在云端收尾压制，完成后将自动回传文件..."
                 if milestone > progress_sent:
-                    try:
-                        on_progress(milestone)
-                        progress_sent = milestone
-                    except Exception:
-                        pass
+                    self._emit_progress(on_progress, milestone, stage_msg)
+                    progress_sent = milestone
 
             # 发出 12 秒后若输入框里还留着文字 / 附件 = 这条消息没发出去，补点一次发送；45 秒仍没发出就报错。
             if elapsed > (12.0 if is_followup else 25.0) and not is_new_agent_reply:
@@ -1499,6 +1535,20 @@ class MuseEngine:
                 raise MuseGenerationError(
                     "Muse 未建立视频任务线程，页面在提交结束后持续无响应（已提前停止等待）")
         return None
+
+    @staticmethod
+    def _emit_progress(on_progress, pct: int, stage_text: str = "") -> None:
+        if not on_progress:
+            return
+        try:
+            on_progress(pct, stage_text)
+        except TypeError:
+            try:
+                on_progress(pct)
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     @staticmethod
     def _clean_model_text(text: str, limit: int = 240) -> str:
@@ -1812,9 +1862,10 @@ class MuseEngine:
 
     def extract_bytes(self, src: str, expect: str = "image", retries: int = 4):
         last = "未知"
+        js_timeout = 900 if expect == "video" else 600
         for _ in range(retries):
             raw = self.page.js(self._EXTRACT_JS % (json.dumps(src), json.dumps(expect)),
-                               await_promise=True, timeout=600)
+                               await_promise=True, timeout=js_timeout)
             try:
                 info = json.loads(raw) if isinstance(raw, str) else raw
             except Exception:  # noqa: BLE001
@@ -1943,7 +1994,7 @@ class MuseEngine:
         return None
 
     # ---------------- 下载兜底 ----------------
-    def _download_fallback(self, src: str, timeout: int = 180) -> str | None:
+    def _download_fallback(self, src: str, timeout: int = 600) -> str | None:
         directory = self.download_dir
         before = set(os.listdir(directory))
         # ponytail: fail closed when the selected result has no local download;
@@ -2217,34 +2268,435 @@ class MuseEngine:
     def _attach_image(self, image_data: str):
         """Backward-compatible single-reference wrapper."""
         self._attach_images([image_data])
-    def _capture_thread_meta(self) -> dict:
+    def _capture_thread_meta(self, base_agent_cnt: int = 0) -> dict:
         try:
-            raw = self.page.js("""(function(){
+            raw = self.page.js("""(function(baseCnt){
+                var userBubbles = [].slice.call(document.querySelectorAll('div[class*="chat-user-bubble"], [class*="user-bubble"], [data-testid*="user-message"]'))
+                    .filter(function(b){ return !/hatch-agent-bubble-bg|agent-bubble/.test(b.className || ''); });
+                var lastUser = userBubbles.length ? userBubbles[userBubbles.length - 1] : null;
                 var bs = [].slice.call(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
                     .filter(function(b){ return /hatch-agent-bubble-bg/.test(b.className || ''); });
-                var lastBubble = bs.length ? bs[bs.length - 1] : null;
-                var lastTxt = lastBubble ? (lastBubble.innerText || '').trim() : '';
-                var domOpts = lastBubble ? [].slice.call(lastBubble.querySelectorAll('button'))
-                    .map(function(btn){ return (btn.innerText || '').trim(); })
-                    .filter(function(t){ return t.length >= 2 && t.length <= 80 && !/^(copy|复制|重试|retry|like|dislike|share|下载|download)$/i.test(t); })
-                    : [];
+                var turnBs = lastUser
+                    ? bs.filter(function(b){ return !!(lastUser.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING); })
+                    : (baseCnt > 0 && bs.length > baseCnt ? bs.slice(baseCnt) : (bs.length ? [bs[bs.length - 1]] : []));
+                if (!turnBs.length && bs.length) turnBs = [bs[bs.length - 1]];
+                var bubbles = [];
+                var domOpts = [];
+                var skipBtnRe = /^(copy|复制|重试|retry|like|dislike|share|下载|download|play|pause|播放|暂停|mute|unmute|静音)$/i;
+                turnBs.forEach(function(b){
+                    [].slice.call(b.querySelectorAll('button')).forEach(function(btn){
+                        var t = (btn.innerText || '').trim();
+                        if (t.length >= 2 && t.length <= 80 && !skipBtnRe.test(t) && domOpts.indexOf(t) < 0) {
+                            domOpts.push(t);
+                        }
+                    });
+                    var clone = b.cloneNode(true);
+                    [].slice.call(clone.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"], video, audio')).forEach(function(n){ n.remove(); });
+                    [].slice.call(clone.querySelectorAll('button')).forEach(function(btn){
+                        var t = (btn.innerText || '').trim();
+                        if (!t || skipBtnRe.test(t) || domOpts.indexOf(t) >= 0) btn.remove();
+                    });
+                    var txt = (clone.innerText || '').trim();
+                    if (!txt && !b.querySelector('video, audio, img')) {
+                        txt = (b.innerText || '').trim();
+                    }
+                    if (txt && !/^\\d+:\\d{2}(?:\\s*\\/\\s*\\d+:\\d{2})?$/.test(txt) && bubbles[bubbles.length - 1] !== txt) {
+                        bubbles.push(txt);
+                    }
+                });
                 return JSON.stringify({
                     thread_url: location.href || '',
-                    reply_text: lastTxt,
+                    bubbles: bubbles,
+                    reply_text: bubbles.join('\\n\\n'),
                     options: domOpts
                 });
-            })()""")
+            })(%d)""" % int(base_agent_cnt or 0))
             data = json.loads(raw) if raw else {}
             url = str(data.get("thread_url") or "")
             if "/thread/" not in url or url.rstrip("/").endswith("/thread/new"):
                 url = ""
+            bubbles = [str(x).strip() for x in (data.get("bubbles") or []) if str(x).strip()]
+            reply_text = str(data.get("reply_text") or "\n\n".join(bubbles)).strip()
             return {
                 "thread_url": url,
-                "reply_text": str(data.get("reply_text") or "").strip(),
+                "bubbles": bubbles,
+                "reply_text": reply_text,
                 "options": [str(x).strip() for x in (data.get("options") or []) if str(x).strip()],
             }
         except Exception:
-            return {"thread_url": "", "reply_text": "", "options": []}
+            return {"thread_url": "", "bubbles": [], "reply_text": "", "options": []}
+
+    def chat_turn(self, cookies: dict, prompt: str = "", timeout: int = 2400,
+                  expires: dict | None = None, account_id: str | None = None,
+                  on_progress=None, reference_images: list[str] | None = None,
+                  stop_event=None, thread_url: str | None = None,
+                  sync_only: bool = False) -> dict:
+        """在 Muse 对话线程中进行真实多轮自由对话：完整采集单轮所有文本气泡与所有新增视频/图片/音频附件。"""
+        deadline = time.monotonic() + timeout
+        valid_thread = thread_url if (thread_url and "/thread/" in thread_url and not thread_url.rstrip("/").endswith("/thread/new")) else None
+        self.ensure_page(cookies, expires, account_id=account_id, target_url=valid_thread)
+        if valid_thread:
+            t_wait = time.time() + 10.0
+            prev_cnt, stable_ticks = -1, 0
+            while time.time() < t_wait:
+                self._scroll_bottom()
+                cnt = self._agent_count()
+                if cnt > 0 and cnt == prev_cnt:
+                    stable_ticks += 1
+                    if stable_ticks >= 2:
+                        break
+                else:
+                    prev_cnt, stable_ticks = cnt, 0
+                time.sleep(0.45)
+        elif not sync_only:
+            self.reset_thread(for_chat=False)
+        self._scroll_bottom()
+
+        if sync_only:
+            raw_hist = self.page.js("""(function(){
+                var skipBtnRe = /^(copy|复制|重试|retry|like|dislike|share|下载|download|play|pause|播放|暂停|mute|unmute|静音)$/i;
+                var nodes = [].slice.call(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"], div[class*="chat-user-bubble"], [data-testid*="user-message"]'));
+                var seen = new Set();
+                var out = [];
+                nodes.forEach(function(el){
+                    if (seen.has(el)) return;
+                    seen.add(el);
+                    var cls = el.className || '';
+                    var tid = el.getAttribute('data-testid') || '';
+                    var isAgent = /hatch-agent-bubble-bg/.test(cls);
+                    var isUser = !isAgent && (/chat-user-bubble|user-bubble/.test(cls) || /user-message/.test(tid));
+                    if (!isAgent && !isUser) return;
+                    var opts = [];
+                    if (isAgent) {
+                        [].slice.call(el.querySelectorAll('button')).forEach(function(btn){
+                            var t = (btn.innerText || '').trim();
+                            if (t.length >= 2 && t.length <= 80 && !skipBtnRe.test(t) && opts.indexOf(t) < 0) opts.push(t);
+                        });
+                    }
+                    var clone = el.cloneNode(true);
+                    [].slice.call(clone.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"], video, audio')).forEach(function(n){ n.remove(); });
+                    if (isAgent) {
+                        [].slice.call(clone.querySelectorAll('button')).forEach(function(btn){
+                            var t = (btn.innerText || '').trim();
+                            if (!t || skipBtnRe.test(t) || opts.indexOf(t) >= 0) btn.remove();
+                        });
+                    }
+                    var txt = (clone.innerText || '').trim();
+                    if (!txt || /^\\d+:\\d{2}(?:\\s*\\/\\s*\\d+:\\d{2})?$/.test(txt)) return;
+                    if (out.length && out[out.length - 1].role === (isUser ? 'user' : 'muse') && out[out.length - 1].text === txt) return;
+                    out.push({ role: isUser ? 'user' : 'muse', text: txt, options: opts });
+                });
+                return JSON.stringify({ thread_url: location.href || '', history: out });
+            })()""")
+            parsed_hist = json.loads(raw_hist) if raw_hist else {}
+            cur_url = str(parsed_hist.get("thread_url") or valid_thread or "")
+            return {
+                "kind": "sync",
+                "thread_url": cur_url if "/thread/" in cur_url else (valid_thread or ""),
+                "history": parsed_hist.get("history") or [],
+                "bubbles": [],
+                "media_items": [],
+                "steps": [],
+                "reply_text": "",
+                "options": [],
+            }
+
+        refs = list(reference_images or [])
+        upload = self._attach_images(refs) if refs else None
+        if not refs:
+            self._clear_attachments()
+        upload_hashes = (upload or {}).get("hashes") or set()
+
+        try:
+            atts_before = self.attachments()
+            baseline_sources = {
+                a.get(k)
+                for a in atts_before
+                for k in ("src", "vSrc", "iSrc", "aSrc")
+                if a.get(k)
+            }
+            base_agent_cnt = self._agent_count()
+            if time.monotonic() >= deadline:
+                raise MuseGenerationError("对话准备超时，已停止发送")
+            if self._send(prompt) not in ("clicked", "enter-sent"):
+                raise MuseGenerationError("消息发送未确认，已停止发送")
+
+            t_sent = time.time() + 6.0
+            retried_send = False
+            while time.time() < t_sent:
+                time.sleep(0.45)
+                if not self._composer_unsent():
+                    break
+                if not retried_send and time.time() + 3.0 >= t_sent:
+                    retried_send = True
+                    self._click_send()
+
+            os.makedirs(self.cfg.media_dir, exist_ok=True)
+            t_start = time.time()
+            last_sig = None
+            stable_ticks = 0
+            progress_sent = 15
+            final_snap: dict = {}
+
+            while time.monotonic() < deadline:
+                if stop_event is not None and stop_event.is_set():
+                    raise MuseGenerationError("对话任务已取消")
+                time.sleep(0.65)
+                self._scroll_bottom()
+
+                snap_raw = self.page.js("""(function(baseCnt, baselineList){
+                    var baseSet = new Set(baselineList || []);
+                    var skipBtnRe = /^(copy|复制|重试|retry|like|dislike|share|下载|download|play|pause|播放|暂停|mute|unmute|静音)$/i;
+                    var hasStop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
+                        || document.querySelector('button[aria-label*="Stop" i]')
+                        || document.querySelector('button[aria-label*="停止"]'));
+                    var userBubbles = [].slice.call(document.querySelectorAll('div[class*="chat-user-bubble"], [class*="user-bubble"], [data-testid*="user-message"]'))
+                        .filter(function(b){ return !/hatch-agent-bubble-bg|agent-bubble/.test(b.className || ''); });
+                    var lastUser = userBubbles.length ? userBubbles[userBubbles.length - 1] : null;
+                    var allAgent = [].slice.call(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
+                        .filter(function(b){ return /hatch-agent-bubble-bg/.test(b.className || ''); });
+                    var turnBs = lastUser
+                        ? allAgent.filter(function(b){ return !!(lastUser.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING); })
+                        : (allAgent.length > baseCnt ? allAgent.slice(baseCnt) : []);
+
+                    var entries = [];
+                    var domOpts = [];
+                    turnBs.forEach(function(b){
+                        [].slice.call(b.querySelectorAll('button')).forEach(function(btn){
+                            var t = (btn.innerText || '').trim();
+                            if (t.length >= 2 && t.length <= 80 && !skipBtnRe.test(t) && domOpts.indexOf(t) < 0) domOpts.push(t);
+                        });
+                        var clone = b.cloneNode(true);
+                        [].slice.call(clone.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"], video, audio')).forEach(function(n){ n.remove(); });
+                        [].slice.call(clone.querySelectorAll('button')).forEach(function(btn){
+                            var t = (btn.innerText || '').trim();
+                            if (!t || skipBtnRe.test(t) || domOpts.indexOf(t) >= 0) btn.remove();
+                        });
+                        var txt = (clone.innerText || '').trim();
+                        if (txt && !/^\\d+:\\d{2}(?:\\s*\\/\\s*\\d+:\\d{2})?$/.test(txt)) {
+                            entries.push({ el: b, type: 'text', text: txt });
+                        }
+                    });
+
+                    var pendingVideo = false;
+                    var seenSrc = new Set();
+                    function checkMedia(el, tidHint) {
+                        if (!el || el.closest('form, [class*="user-bubble"], [data-testid*="user-message"]')) return;
+                        if (lastUser && !(lastUser.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) return;
+                        var tid = (tidHint || el.getAttribute('data-testid') || '').toLowerCase();
+                        var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);
+                        var aud = el.querySelector('audio') || (el.tagName === 'AUDIO' ? el : null);
+                        var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);
+                        var vSrc = v ? (v.currentSrc || v.src || '') : '';
+                        var aSrc = aud ? (aud.currentSrc || aud.src || '') : '';
+                        var iSrc = img ? (img.currentSrc || img.src || '') : '';
+                        if (tid.includes('video') && !vSrc && !(iSrc && /\\.(mp4|webm|mov)(\\?|$)/i.test(iSrc))) {
+                            if (!iSrc || !baseSet.has(iSrc)) pendingVideo = true;
+                            return;
+                        }
+                        var kind = (vSrc || /\\.(mp4|webm|mov)(\\?|$)/i.test(iSrc)) ? 'video'
+                            : (aSrc || tid.includes('audio')) ? 'audio'
+                            : (iSrc ? 'image' : '');
+                        var src = kind === 'video' ? (vSrc || iSrc) : kind === 'audio' ? aSrc : iSrc;
+                        if (!kind || !src || baseSet.has(src) || seenSrc.has(src) || src.includes('avatar') || src.includes('emoji')) return;
+                        seenSrc.add(src);
+                        var primary = kind === 'video' ? (v || img) : kind === 'audio' ? aud : img;
+                        entries.push({
+                            el: el,
+                            type: 'media',
+                            kind: kind,
+                            src: src,
+                            tid: tid,
+                            w: primary ? (primary.videoWidth || primary.naturalWidth || 0) : 0,
+                            h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0
+                        });
+                    }
+                    document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]').forEach(function(a){ checkMedia(a, a.getAttribute('data-testid')); });
+                    document.querySelectorAll('div[class*="hatch-agent-bubble-bg"] img, div[class*="hatch-agent-bubble-bg"] video, div[class*="hatch-agent-bubble-bg"] audio, main audio').forEach(function(m){
+                        checkMedia(m.parentElement || m, m.tagName === 'AUDIO' ? 'agent-audio' : 'agent-media');
+                    });
+
+                    entries.sort(function(a, b){
+                        if (a.el === b.el) return 0;
+                        return (a.el.compareDocumentPosition(b.el) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1;
+                    });
+                    var cleanItems = [];
+                    entries.forEach(function(item){
+                        if (item.type === 'text') {
+                            if (cleanItems.length && cleanItems[cleanItems.length - 1].type === 'text' && cleanItems[cleanItems.length - 1].text === item.text) return;
+                            cleanItems.push({ type: 'text', text: item.text });
+                        } else {
+                            cleanItems.push({ type: 'media', kind: item.kind, src: item.src, tid: item.tid, w: item.w, h: item.h });
+                        }
+                    });
+
+                    var tail = document.body ? (document.body.innerText || '').slice(-900) : '';
+                    return JSON.stringify({
+                        hasStop: hasStop,
+                        pendingVideo: pendingVideo,
+                        items: cleanItems,
+                        options: domOpts,
+                        thread_url: location.href || '',
+                        tail: tail
+                    });
+                })(%d, %s)""" % (int(base_agent_cnt or 0), json.dumps(list(baseline_sources))))
+
+                snap = json.loads(snap_raw) if snap_raw else {}
+                has_stop = bool(snap.get("hasStop"))
+                pending_video = bool(snap.get("pendingVideo"))
+                items = snap.get("items") or []
+                tail = snap.get("tail") or ""
+                elapsed = time.time() - t_start
+
+                if re.search(r"额度不足|积分不足|out of credits|达到上限|token limit", tail, re.I):
+                    raise MuseGenerationError("账号额度不足")
+
+                text_bubbles = [it["text"] for it in items if it.get("type") == "text" and it.get("text")]
+                media_entries = [it for it in items if it.get("type") == "media" and it.get("src")]
+
+                if on_progress:
+                    if pending_video:
+                        pct = 60 if elapsed > 45 else 45
+                        self._emit_progress(on_progress, pct, "Muse 正在对话中生成视频画面，完成后自动上画布...")
+                        progress_sent = max(progress_sent, pct)
+                    elif has_stop and text_bubbles:
+                        preview_line = re.sub(r"\s+", " ", text_bubbles[-1]).strip()[:38]
+                        self._emit_progress(on_progress, max(progress_sent, 35), f"Muse 正在回复：{preview_line}...")
+                        progress_sent = max(progress_sent, 35)
+                    elif has_stop and progress_sent < 25:
+                        self._emit_progress(on_progress, 25, "Muse 正在思考与处理你的消息...")
+                        progress_sent = 25
+
+                has_any_reply = bool(text_bubbles) or bool(media_entries)
+                if has_any_reply and not has_stop and not pending_video:
+                    sig = json.dumps(items, ensure_ascii=False)
+                    if sig == last_sig:
+                        stable_ticks += 1
+                    else:
+                        last_sig = sig
+                        stable_ticks = 0
+                    joined_txt = "\n\n".join(text_bubbles)
+                    # 若文字明确说正在生成/已生成但媒体卡片尚未挂载，多等一会儿以防漏抓图片/视频
+                    need_ticks = 22 if (not media_entries and self._media_status_pending(joined_txt)) else 4
+                    if stable_ticks >= need_ticks:
+                        final_snap = snap
+                        break
+                else:
+                    stable_ticks = 0
+
+            if not final_snap:
+                raise MuseGenerationError("等待 Muse 对话回复超时")
+
+            items = final_snap.get("items") or []
+            bubbles: list[str] = []
+            media_items: list[dict] = []
+            steps: list[dict] = []
+
+            has_media_to_pull = any(it.get("type") == "media" for it in items)
+            if has_media_to_pull:
+                self._emit_progress(on_progress, 88, "Muse 已生成媒体文件，正在回传并自动同步到画布...")
+
+            for it in items:
+                if it.get("type") == "text":
+                    txt = str(it.get("text") or "").strip()
+                    if txt:
+                        bubbles.append(txt)
+                        steps.append({"type": "text", "text": txt})
+                elif it.get("type") == "media":
+                    m_kind = it.get("kind") or "image"
+                    m_src = it.get("src") or ""
+                    if not m_src:
+                        continue
+                    data = mime = url = None
+                    try:
+                        data, mime, url = self.extract_bytes(m_src, expect="video" if m_kind == "video" else "image")
+                    except Exception:  # noqa: BLE001
+                        self._debug_dump("chat-extract-fail")
+                    if data and hashlib.sha256(data).hexdigest() in upload_hashes:
+                        continue
+                    saved_item = None
+                    if data:
+                        if m_kind == "image":
+                            hi_res = self._try_lightbox_fullres(m_src, len(data), upload_hashes)
+                            if hi_res:
+                                saved_item = {
+                                    "kind": "image",
+                                    "filename": hi_res["filename"],
+                                    "size": hi_res["size"],
+                                    "mime": hi_res.get("mime") or "image/png",
+                                    "w": hi_res.get("w") or it.get("w") or 0,
+                                    "h": hi_res.get("h") or it.get("h") or 0,
+                                }
+                        if not saved_item:
+                            if m_kind == "audio":
+                                ext = ".mp3"
+                                for k_ext, v_ext in (("wav", ".wav"), ("mp3", ".mp3"), ("mpeg", ".mp3"), ("ogg", ".ogg"), ("opus", ".opus"), ("m4a", ".m4a"), ("mp4", ".m4a"), ("aac", ".aac")):
+                                    if k_ext in (mime or "").lower() or (url or "").lower().endswith(v_ext):
+                                        ext = v_ext
+                                        break
+                            else:
+                                ext = self._pick_ext(mime, url, m_kind)
+                            name = f"{uuid.uuid4().hex}{ext}"
+                            dst = os.path.join(self.cfg.media_dir, name)
+                            with open(dst, "wb") as f:
+                                f.write(data)
+                            real_kind = "video" if ext in (".mp4", ".webm", ".mov") else ("audio" if ext in (".mp3", ".wav", ".m4a", ".aac", ".ogg", ".opus") else "image")
+                            saved_item = {
+                                "kind": real_kind,
+                                "filename": name,
+                                "size": len(data),
+                                "mime": mime or "",
+                                "w": it.get("w") or 0,
+                                "h": it.get("h") or 0,
+                            }
+                    else:
+                        dl_path = self._download_fallback(m_src)
+                        if dl_path:
+                            with open(dl_path, "rb") as f:
+                                digest = hashlib.sha256(f.read()).hexdigest()
+                            if digest in upload_hashes:
+                                os.remove(dl_path)
+                                continue
+                            ext = os.path.splitext(dl_path)[1].lower() or (".mp4" if m_kind == "video" else ".png")
+                            name = f"{uuid.uuid4().hex}{ext}"
+                            dst = os.path.join(self.cfg.media_dir, name)
+                            shutil.move(dl_path, dst)
+                            real_kind = "video" if ext in (".mp4", ".webm", ".mov") else ("audio" if ext in (".mp3", ".wav", ".m4a", ".aac", ".ogg", ".opus") else "image")
+                            saved_item = {
+                                "kind": real_kind,
+                                "filename": name,
+                                "size": os.path.getsize(dst),
+                                "mime": mimetypes.guess_type(dst)[0] or "",
+                                "w": it.get("w") or 0,
+                                "h": it.get("h") or 0,
+                            }
+                    if saved_item:
+                        idx = len(media_items)
+                        media_items.append(saved_item)
+                        steps.append({"type": "media", "media_index": idx})
+
+            cur_url = str(final_snap.get("thread_url") or "")
+            if "/thread/" not in cur_url or cur_url.rstrip("/").endswith("/thread/new"):
+                cur_url = valid_thread or ""
+            reply_text = "\n\n".join(bubbles).strip()
+            dom_opts = [str(x).strip() for x in (final_snap.get("options") or []) if str(x).strip()]
+            final_opts = dom_opts or self._extract_muse_options(reply_text)
+            primary_media = media_items[0] if media_items else None
+
+            return {
+                "kind": primary_media["kind"] if primary_media else "text",
+                "filename": primary_media["filename"] if primary_media else "",
+                "size": primary_media["size"] if primary_media else 0,
+                "bubbles": bubbles,
+                "media_items": media_items,
+                "steps": steps,
+                "reply_text": reply_text,
+                "options": final_opts,
+                "thread_url": cur_url,
+            }
+        finally:
+            if upload:
+                shutil.rmtree(upload["dir"], ignore_errors=True)
 
     # ---------------- 主流程 ----------------
     def generate(self, cookies: dict, prompt: str, expect: str = "image",
@@ -2339,6 +2791,14 @@ class MuseEngine:
 
             data = mime = url = None
             selected_src = (att.get("vSrc") if expect == "video" else None) or att.get("src") or ""
+            if expect == "video":
+                self._emit_progress(
+                    on_progress,
+                    88,
+                    "视频已在云端生成完毕！正在回传大体积视频文件（回传较慢，后台正在全力拉取中，请勿关闭）...",
+                )
+            else:
+                self._emit_progress(on_progress, 88, "图片已生成，正在提取高清原图...")
             try:
                 data, mime, url = self.extract_bytes(selected_src, expect=expect)
             except Exception:  # noqa: BLE001
@@ -2369,6 +2829,12 @@ class MuseEngine:
                         "via": "blob", "attachment": att.get("tid"),
                         "w": att.get("w"), "h": att.get("h")}
 
+            if expect == "video":
+                self._emit_progress(
+                    on_progress,
+                    92,
+                    "视频文件较大，正在切换浏览器高速通道回传到本地（仍在干活中，请稍候）...",
+                )
             path = self._download_fallback(selected_src)
             if not path:
                 raise MuseGenerationError("已生成但未能取回文件")

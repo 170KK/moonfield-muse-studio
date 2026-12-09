@@ -11,9 +11,23 @@ import { runModelPlugin } from "./model-plugin";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 
+type FollowupMediaPayload = {
+    kind: "video" | "image" | "audio";
+    url: string;
+    filename?: string;
+    bytes?: number;
+    mime?: string;
+    w?: number;
+    h?: number;
+};
+type FollowupStepPayload = { type: "text"; text: string } | { type: "media"; media_index: number };
+type FollowupHistoryItem = { role: "user" | "muse"; text: string; options?: string[] };
+
 type VideoResponse = {
     id: string;
     status?: string;
+    progress?: number;
+    stage_text?: string;
     error?: { message?: string };
     url?: string;
     result_url?: string;
@@ -22,13 +36,18 @@ type VideoResponse = {
     thread_url?: string;
     account?: string;
     reply_text?: string;
+    bubbles?: string[];
+    media_items?: FollowupMediaPayload[];
+    steps?: FollowupStepPayload[];
+    history?: FollowupHistoryItem[];
     media_kind?: string;
     needs_input?: boolean;
     options?: string[];
 };
 type ApiVideoResponse = VideoResponse | { code?: number | string; data?: VideoResponse | null; msg?: string; message?: string; error?: { message?: string } };
 type ApiEnvelope<T> = T | { code?: number | string; data?: T | null; msg?: string; message?: string; error?: { message?: string } };
-type RequestOptions = { signal?: AbortSignal };
+export type VideoProgressInfo = { progress?: number; stageText?: string };
+type RequestOptions = { signal?: AbortSignal; onProgress?: (info: VideoProgressInfo) => void };
 type VideoMediaOptions = RequestOptions & { videos?: ReferenceVideo[]; audios?: ReferenceAudio[]; threadUrl?: string; accountId?: string };
 const apiText = (key: string, options?: Record<string, unknown>) => i18n.t(`apiErrors.${key}`, options);
 
@@ -59,9 +78,23 @@ export type VideoGenerationResult = {
     museAccountId?: string;
     museReplyText?: string;
 };
+export type MuseFollowupMediaItem = {
+    kind: "video" | "image" | "audio";
+    url: string;
+    blob?: Blob;
+    dataUrl?: string;
+    mimeType?: string;
+    width?: number;
+    height?: number;
+};
+
 export type MuseFollowupResult = {
-    kind: "video" | "image" | "text";
+    kind: "video" | "image" | "audio" | "text" | "sync";
     replyText: string;
+    bubbles: string[];
+    mediaItems: MuseFollowupMediaItem[];
+    steps: Array<{ type: "text"; text: string } | { type: "media"; mediaIndex: number }>;
+    history?: Array<{ role: "user" | "muse"; text: string; options?: string[] }>;
     options?: string[];
     threadUrl: string;
     accountId?: string;
@@ -270,8 +303,18 @@ async function pollOpenAIVideoTask(config: AiConfig, task: VideoGenerationTask, 
             museReplyText: video.reply_text || undefined,
         };
         const url = videoResultUrl(video);
-        if (url) return { status: "completed", result: { ...(await videoResultFromUrl(url, options)), url, ...museMeta } };
+        if (url) {
+            options?.onProgress?.({
+                progress: 95,
+                stageText: "视频已回传至本地服务，正在加载大文件至画布播放器（请稍候）...",
+            });
+            return { status: "completed", result: { ...(await videoResultFromUrl(url, options)), url, ...museMeta } };
+        }
         if (video.status === "completed") {
+            options?.onProgress?.({
+                progress: 95,
+                stageText: "视频已生成完毕，正在拉取视频流至画布缓存...",
+            });
             const content = await axios.get<Blob>(aiApiUrl(config, `/videos/${task.id}/content`), { headers: aiHeaders(config), responseType: "blob", signal: options?.signal });
             await assertVideoBlob(content.data);
             return { status: "completed", result: { blob: content.data, ...museMeta } };
@@ -286,6 +329,12 @@ async function pollOpenAIVideoTask(config: AiConfig, task: VideoGenerationTask, 
             };
         }
         if (video.status === "failed" || video.status === "cancelled") return { status: "failed", error: readApiErrorMessage(video.error?.message) || apiText("videoGenerationFailed") };
+        if (typeof video.progress === "number" || video.stage_text) {
+            options?.onProgress?.({
+                progress: typeof video.progress === "number" ? video.progress : undefined,
+                stageText: video.stage_text || undefined,
+            });
+        }
         return { status: "pending" };
     } catch (error) {
         throw new Error(readAxiosError(error, apiText("videoTaskQueryFailed")));
@@ -449,7 +498,14 @@ export async function openMuseInspectWindow(
 
 export async function sendMuseFollowup(
     config: AiConfig,
-    params: { threadUrl: string; accountId?: string; prompt: string; expect: "video" | "image" },
+    params: {
+        threadUrl?: string;
+        accountId?: string;
+        prompt?: string;
+        expect?: "video" | "image" | "any";
+        images?: string[];
+        syncOnly?: boolean;
+    },
     options?: RequestOptions,
 ): Promise<MuseFollowupResult> {
     const selectedModel = (config.model || config.videoModel || config.imageModel || "muse-video").trim();
@@ -458,10 +514,12 @@ export async function sendMuseFollowup(
         await axios.post<VideoResponse>(
             aiApiUrl(requestConfig, "/muse/followup"),
             {
-                thread_url: params.threadUrl,
+                thread_url: params.threadUrl || undefined,
                 account_id: params.accountId || undefined,
-                prompt: params.prompt,
-                expect: params.expect,
+                prompt: params.prompt || "",
+                expect: params.expect || "any",
+                images: params.images?.length ? params.images : undefined,
+                sync_only: Boolean(params.syncOnly),
             },
             { headers: aiHeaders(requestConfig, "application/json"), signal: options?.signal },
         )
@@ -475,54 +533,139 @@ export async function sendMuseFollowup(
                     signal: options?.signal,
                 })
             ).data;
+            if (typeof state.progress === "number" || state.stage_text) {
+                options?.onProgress?.({
+                    progress: typeof state.progress === "number" ? state.progress : undefined,
+                    stageText: state.stage_text || undefined,
+                });
+            }
             if (state.status === "failed" || state.status === "cancelled") {
-                throw videoTaskFailed(readApiErrorMessage(state.error?.message) || "Muse 对话改稿失败");
+                throw videoTaskFailed(readApiErrorMessage(state.error?.message) || "Muse 对话失败");
             }
             if (state.status === "completed") {
-                const mediaKind = state.media_kind === "image" ? "image" : state.media_kind === "video" ? "video" : "text";
-                const mediaUrl = videoResultUrl(state);
-                if (mediaKind === "video" && mediaUrl) {
-                    const res = await videoResultFromUrl(mediaUrl, options);
+                const threadUrl = state.thread_url || params.threadUrl || "";
+                const accountId = state.account || params.accountId;
+                if (params.syncOnly || state.media_kind === "sync") {
                     return {
-                        kind: "video",
-                        replyText: state.reply_text || "",
-                        threadUrl: state.thread_url || params.threadUrl,
-                        accountId: state.account || params.accountId,
-                        blob: res.blob,
-                        url: res.url || mediaUrl,
-                        mimeType: res.mimeType || "video/mp4",
+                        kind: "sync",
+                        replyText: "",
+                        bubbles: [],
+                        mediaItems: [],
+                        steps: [],
+                        history: Array.isArray(state.history) ? state.history : [],
+                        threadUrl,
+                        accountId,
                     };
                 }
-                if (mediaKind === "image" && mediaUrl) {
-                    let dataUrl = mediaUrl;
-                    try {
-                        const imgRes = await axios.get<Blob>(withLocalProxy(mediaUrl), { responseType: "blob", signal: options?.signal });
-                        dataUrl = await readFileAsDataUrl(new File([imgRes.data], "muse.png", { type: imgRes.data.type || "image/png" }));
-                    } catch {
-                        // fallback to url
+
+                const rawMediaList: FollowupMediaPayload[] =
+                    Array.isArray(state.media_items) && state.media_items.length > 0
+                        ? state.media_items
+                        : (() => {
+                              const legacyUrl = videoResultUrl(state) || state.url || "";
+                              if (!legacyUrl || (state.media_kind !== "video" && state.media_kind !== "image" && state.media_kind !== "audio")) {
+                                  return [];
+                              }
+                              return [{ kind: state.media_kind, url: legacyUrl }];
+                          })();
+
+                const hydratedMedia: MuseFollowupMediaItem[] = [];
+                for (let idx = 0; idx < rawMediaList.length; idx += 1) {
+                    const item = rawMediaList[idx];
+                    if (!item?.url) continue;
+                    if (item.kind === "video") {
+                        options?.onProgress?.({
+                            progress: 94,
+                            stageText: `正在加载 Muse 生成的视频 (${idx + 1}/${rawMediaList.length}) 到画布...`,
+                        });
+                        const res = await videoResultFromUrl(item.url, options);
+                        hydratedMedia.push({
+                            kind: "video",
+                            url: res.url || item.url,
+                            blob: res.blob,
+                            mimeType: res.mimeType || item.mime || "video/mp4",
+                            width: item.w || undefined,
+                            height: item.h || undefined,
+                        });
+                    } else if (item.kind === "image") {
+                        options?.onProgress?.({
+                            progress: 93,
+                            stageText: `正在加载 Muse 生成的高清图片 (${idx + 1}/${rawMediaList.length}) 到画布...`,
+                        });
+                        let dataUrl = item.url;
+                        try {
+                            const imgRes = await axios.get<Blob>(withLocalProxy(item.url), { responseType: "blob", signal: options?.signal });
+                            dataUrl = await readFileAsDataUrl(new File([imgRes.data], "muse.png", { type: imgRes.data.type || "image/png" }));
+                        } catch {
+                            // fallback to url
+                        }
+                        hydratedMedia.push({
+                            kind: "image",
+                            url: item.url,
+                            dataUrl,
+                            mimeType: item.mime || "image/png",
+                            width: item.w || undefined,
+                            height: item.h || undefined,
+                        });
+                    } else if (item.kind === "audio") {
+                        let audioBlob: Blob | undefined;
+                        try {
+                            const audRes = await axios.get<Blob>(withLocalProxy(item.url), { responseType: "blob", signal: options?.signal });
+                            audioBlob = audRes.data;
+                        } catch {
+                            // fallback to url
+                        }
+                        hydratedMedia.push({
+                            kind: "audio",
+                            url: item.url,
+                            blob: audioBlob,
+                            mimeType: item.mime || audioBlob?.type || "audio/mpeg",
+                        });
                     }
-                    return {
-                        kind: "image",
-                        replyText: state.reply_text || "",
-                        options: Array.isArray(state.options) ? state.options : [],
-                        threadUrl: state.thread_url || params.threadUrl,
-                        accountId: state.account || params.accountId,
-                        url: dataUrl,
-                    };
                 }
+
+                const bubbles =
+                    Array.isArray(state.bubbles) && state.bubbles.length > 0
+                        ? state.bubbles.filter((b) => typeof b === "string" && b.trim())
+                        : state.reply_text?.trim()
+                          ? [state.reply_text.trim()]
+                          : [];
+
+                const rawSteps = Array.isArray(state.steps) ? state.steps : [];
+                const steps: Array<{ type: "text"; text: string } | { type: "media"; mediaIndex: number }> =
+                    rawSteps.length > 0
+                        ? rawSteps
+                              .map((st) =>
+                                  st.type === "text"
+                                      ? { type: "text" as const, text: st.text }
+                                      : { type: "media" as const, mediaIndex: st.media_index },
+                              )
+                              .filter((st) => (st.type === "text" ? Boolean(st.text?.trim()) : st.mediaIndex >= 0 && st.mediaIndex < hydratedMedia.length))
+                        : [
+                              ...bubbles.map((b) => ({ type: "text" as const, text: b })),
+                              ...hydratedMedia.map((_, i) => ({ type: "media" as const, mediaIndex: i })),
+                          ];
+
+                const firstMedia = hydratedMedia[0];
                 return {
-                    kind: "text",
-                    replyText: state.reply_text || "Muse 已回复，但未生成新的媒体文件。",
+                    kind: firstMedia ? firstMedia.kind : "text",
+                    replyText: state.reply_text || bubbles.join("\n\n") || "",
+                    bubbles,
+                    mediaItems: hydratedMedia,
+                    steps,
                     options: Array.isArray(state.options) ? state.options : [],
-                    threadUrl: state.thread_url || params.threadUrl,
-                    accountId: state.account || params.accountId,
+                    threadUrl,
+                    accountId,
+                    blob: firstMedia?.blob,
+                    url: firstMedia?.dataUrl || firstMedia?.url,
+                    mimeType: firstMedia?.mimeType,
                 };
             }
         } catch (error) {
             if (options?.signal?.aborted || (error instanceof DOMException && error.name === "AbortError")) throw error;
             if (isVideoTaskFailed(error)) throw error;
         }
-        await delay(2500, options?.signal);
+        await delay(2000, options?.signal);
     }
     throw new DOMException("Aborted", "AbortError");
 }
@@ -542,7 +685,7 @@ function unwrapEnvelope<T>(payload: ApiEnvelope<T>, emptyMessage: string): T {
 }
 
 function videoResultUrl(payload: VideoResponse) {
-    return [payload.video_url, payload.result_url, payload.url, payload.content?.video_url, payload.content?.url].find((url) => typeof url === "string" && (isPublicMediaUrl(url) || /\.mp4(\?|#|$)/i.test(url)));
+    return [payload.video_url, payload.result_url, payload.url, payload.content?.video_url, payload.content?.url].find((url) => typeof url === "string" && (isPublicMediaUrl(url) || /\.(mp4|webm|mov)(\?|#|$)/i.test(url)));
 }
 
 function readApiErrorMessage(value: unknown): string {

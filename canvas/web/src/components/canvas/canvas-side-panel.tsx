@@ -1193,6 +1193,9 @@ function PromptSourceGroup({
 
     const insertPrompt = (item: Prompt) => onInsert({ kind: "text", content: item.prompt, title: item.title });
     const createVideoNodeFromPrompt = (item: Prompt) => {
+        const needsRef =
+            item.tags.includes("需参考图") ||
+            /基于参考图|使用所附图片|参考图中的|参考图片|人物形象必须严格参考图片/.test(item.prompt);
         if (isLongOrMultiSegmentPrompt(item.prompt, item.imageCount, item.tags)) {
             const segments = splitLongVideoPrompt(item.prompt, item.imageCount || 30, item.title);
             if (segments.length >= 2) {
@@ -1201,6 +1204,8 @@ function PromptSourceGroup({
                     title: item.title,
                     segments,
                     aspect: item.imageSize || undefined,
+                    needsRef,
+                    rawPrompt: item.prompt,
                 });
                 return;
             }
@@ -1211,6 +1216,7 @@ function PromptSourceGroup({
             title: item.title,
             aspect: item.imageSize || undefined,
             seconds: item.imageCount || undefined,
+            needsRef,
         });
     };
 

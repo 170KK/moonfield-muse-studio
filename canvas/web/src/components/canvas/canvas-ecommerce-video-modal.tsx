@@ -865,9 +865,9 @@ export function CanvasEcommerceVideoModal({
                                                     <InputNumber
                                                         size="small"
                                                         min={3}
-                                                        max={10}
+                                                        max={60}
                                                         value={shot.duration}
-                                                        onChange={(v) => updateShot(shot.id, { duration: Math.min(10, Math.max(3, Number(v) || 6)) })}
+                                                        onChange={(v) => updateShot(shot.id, { duration: Math.min(60, Math.max(3, Number(v) || 6)) })}
                                                         style={{ width: 58 }}
                                                         suffix="s"
                                                     />

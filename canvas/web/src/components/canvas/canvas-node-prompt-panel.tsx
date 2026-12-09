@@ -113,8 +113,8 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
                                 </Button>
                             </Tooltip>
                         ) : null}
-                        {(mode === "video" || mode === "image") && onOpenMuseChat ? (
-                            <Tooltip title={node.metadata?.museThreadUrl ? "在当前 Muse 原线程里继续对话/选择选项，新成果自动回填到画布" : "打开 Muse 对话改稿面板"}>
+                        {onOpenMuseChat ? (
+                            <Tooltip title={node.metadata?.museThreadUrl ? "在 Muse 原对话小窗里自由多轮交流，返回的视频/图片会自动生成到画布" : "打开 Muse 实时对话小窗，自由交流或附图创作，返回的视频/图片自动显示到画布"}>
                                 <Button
                                     size="small"
                                     type="default"

@@ -591,6 +591,7 @@ class VideoRequest(BaseModel):
     aspect_ratio: str | None = None
     resolution: str | None = None
     fps: int | None = None
+    generate_audio: bool | None = None
     timeout: int | None = None
     extra: str | None = None
     mode: str | None = None
@@ -1079,7 +1080,12 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     user_prompt = r.prompt.strip()
     ar = (r.aspect_ratio or "").strip().lower()
     sz = (r.size or "").strip().lower()
-    dur = r.duration or 6
+    dur = max(1, min(60, int(r.duration or 6)))
+    dur_clause = (
+        f"时长严格为 {dur} 秒（请完整生成或分段连贯合成足额 {dur} 秒长视频后交付最终完整成片）"
+        if dur > 10
+        else f"时长严格为 {dur} 秒"
+    )
     mode = (r.mode or "").strip().lower()
     is_strict = mode in ("strict", "strict_consistency", "consistency", "frames_strict", "reference_strict")
     is_frames = mode in ("frames", "first_last", "frames_strict")
@@ -1127,24 +1133,28 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     parts = []
     if is_vertical:
         if has_ref:
-            parts.append(f"{reference_instruction}：生成一个严格9:16竖屏手机满屏的动态{gen_word}（9:16 native full-bleed vertical portrait video，720x1280，高大于宽的原生竖屏满屏构图，上下空间自然延展真实台面与背景，严禁生成横屏、上下黑边、上下模糊填充边或画中画，严禁凭空添加任何品牌文字或Logo，时长严格为 {dur} 秒）：{user_prompt}")
+            parts.append(f"{reference_instruction}：生成一个严格9:16竖屏手机满屏的动态{gen_word}（9:16 native full-bleed vertical portrait video，720x1280，高大于宽的原生竖屏满屏构图，上下空间自然延展真实台面与背景，严禁生成横屏、上下黑边、上下模糊填充边或画中画，严禁凭空添加任何品牌文字或Logo，{dur_clause}）：{user_prompt}")
         else:
-            parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个严格9:16竖屏手机满屏视频（9:16 native full-bleed vertical portrait video，720x1280，高大于宽的手机全屏竖版画面，严禁生成横屏、黑边或上下模糊填充边，保持垂直构图，时长严格为 {dur} 秒）：{user_prompt}")
+            parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个严格9:16竖屏手机满屏视频（9:16 native full-bleed vertical portrait video，720x1280，高大于宽的手机全屏竖版画面，严禁生成横屏、黑边或上下模糊填充边，保持垂直构图，{dur_clause}）：{user_prompt}")
     elif any(k in ar or k in sz for k in ("16:9", "16/9", "landscape", "横屏", "1280x720", "1920x1080")):
         if has_ref:
-            parts.append(f"{reference_instruction}：生成一个16:9宽屏横屏{gen_word}（16:9 widescreen landscape video，时长严格为 {dur} 秒）：{user_prompt}")
+            parts.append(f"{reference_instruction}：生成一个16:9宽屏横屏{gen_word}（16:9 widescreen landscape video，{dur_clause}）：{user_prompt}")
         else:
-            parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个16:9横屏宽屏视频（16:9 widescreen landscape video，时长严格为 {dur} 秒）：{user_prompt}")
+            parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个16:9横屏宽屏视频（16:9 widescreen landscape video，{dur_clause}）：{user_prompt}")
     else:
         if has_ref:
-            parts.append(f"{reference_instruction}：生成动态{gen_word}（时长严格为 {dur} 秒）：{user_prompt}")
+            parts.append(f"{reference_instruction}：生成动态{gen_word}（{dur_clause}）：{user_prompt}")
         else:
-            parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个视频（时长严格为 {dur} 秒）：{user_prompt}")
+            parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个视频（{dur_clause}）：{user_prompt}")
 
     if r.resolution:
         parts.append(f"画质规格：{r.resolution}")
     fps_val = max(30, min(60, int(r.fps or 30)))
     parts.append(f"帧率规格：{fps_val}fps 高帧率（{fps_val}fps smooth continuous motion, fluid camera movement, no choppy or dropped frames）")
+    if r.generate_audio is False:
+        parts.append("音频规格：静音无声视频（no audio track）")
+    else:
+        parts.append("音频规格：必须同步生成带音轨的有声视频，自然包含贴合画面动作的真实环境音、器物动作音效与清晰自然人声（若画面有人物说话或互动，严禁输出无声哑剧）")
     if r.extra:
         parts.append(r.extra)
     return "，".join(parts)
@@ -1262,7 +1272,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
                     on_acquired=None, on_account=None, on_queue=None, on_error=None,
-                    thread_url: str | None = None, allow_text_only: bool = False) -> tuple[dict, str | None]:
+                    thread_url: str | None = None, allow_text_only: bool = False,
+                    sync_only: bool = False) -> tuple[dict, str | None]:
     if not any(a.get("enabled", True) and a.get("cookies") for a in store.accounts):
         raise MuseGenerationError("没有可用的生成账号，请检查账号池")
     _sync_concurrency_limits()
@@ -1279,7 +1290,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                                       on_acquired=on_acquired, on_account=on_account,
                                       on_queue=on_queue, on_error=on_error,
                                       queued=queued, queue_timeout=queue_timeout,
-                                      thread_url=thread_url, allow_text_only=allow_text_only)
+                                      thread_url=thread_url, allow_text_only=allow_text_only,
+                                      sync_only=sync_only)
     finally:
         GEN_LOCK.release()
 
@@ -1290,7 +1302,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     reference_images: list[str] | None = None,
                     deadline=None, on_acquired=None, on_account=None,
                     on_queue=None, on_error=None, queued=0.0, queue_timeout=None,
-                    thread_url: str | None = None, allow_text_only: bool = False) -> tuple[dict, str | None]:
+                    thread_url: str | None = None, allow_text_only: bool = False,
+                    sync_only: bool = False) -> tuple[dict, str | None]:
     if queue_timeout is None:
         _sync_concurrency_limits()
     queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
@@ -1346,17 +1359,31 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 if remaining <= 0:
                     raise MuseGenerationError("生成准备超时（不含排队时间），尚未发送本次提示词")
                 refs = list(reference_images or [])
-                engine_kwargs = {}
-                if len(refs) == 1 and not reference_image:
-                    reference_image = refs[0]
-                elif len(refs) > 1:
-                    engine_kwargs["reference_images"] = refs
-                res = engine.generate(cur_acc["cookies"], prompt, expect=kind,
-                                      timeout=remaining, expires=cur_acc.get("cookies_exp"),
-                                      account_id=cur_acc["id"], on_progress=on_progress,
-                                      reference_image=reference_image,
-                                      thread_url=thread_url, allow_text_only=allow_text_only,
-                                      **engine_kwargs)
+                if kind == "followup":
+                    all_refs = list(refs) if refs else ([reference_image] if reference_image else [])
+                    res = engine.chat_turn(
+                        cur_acc["cookies"],
+                        prompt=prompt,
+                        timeout=remaining,
+                        expires=cur_acc.get("cookies_exp"),
+                        account_id=cur_acc["id"],
+                        on_progress=on_progress,
+                        reference_images=all_refs,
+                        thread_url=thread_url,
+                        sync_only=sync_only,
+                    )
+                else:
+                    engine_kwargs = {}
+                    if len(refs) == 1 and not reference_image:
+                        reference_image = refs[0]
+                    elif len(refs) > 1:
+                        engine_kwargs["reference_images"] = refs
+                    res = engine.generate(cur_acc["cookies"], prompt, expect=kind,
+                                          timeout=remaining, expires=cur_acc.get("cookies_exp"),
+                                          account_id=cur_acc["id"], on_progress=on_progress,
+                                          reference_image=reference_image,
+                                          thread_url=thread_url, allow_text_only=allow_text_only,
+                                          **engine_kwargs)
                 store.mark(cur_acc["id"], True, "")
                 _sync_cookies(cur_acc["id"])
                 return res, cur_acc["id"]
@@ -1687,6 +1714,16 @@ async def _video_request_from_form(request: Request) -> VideoRequest:
         except (TypeError, ValueError):
             return None
 
+    def _bool(value) -> bool | None:
+        if value is None:
+            return None
+        s = str(value).strip().lower()
+        if s in ("true", "1", "on", "yes"):
+            return True
+        if s in ("false", "0", "off", "no"):
+            return False
+        return None
+
     size = form.get("size") or None
     ratio = form.get("ratio") or form.get("aspect_ratio") or None
     return VideoRequest(
@@ -1697,6 +1734,7 @@ async def _video_request_from_form(request: Request) -> VideoRequest:
         aspect_ratio=str(ratio) if ratio else None,
         resolution=str(form.get("resolution_name") or form.get("resolution") or "") or None,
         fps=_int(form.get("fps")),
+        generate_audio=_bool(form.get("generate_audio")),
         timeout=_int(form.get("timeout")),
         extra=str(form.get("extra") or "") or None,
         mode=str(form.get("mode") or "") or None,
@@ -1726,27 +1764,40 @@ async def create_video(request: Request, _=Depends(auth)):
         _prepare_reference_images, _video_references(req))
 
     prompt = build_video_prompt(req, _reference_kinds(ref_images))
-    timeout = req.timeout or CFG.video_timeout
+    req_dur = max(1, min(60, int(req.duration or 6)))
+    base_timeout = req.timeout or CFG.video_timeout
+    # >10s 长视频涉及 Muse 云端多段生成拼接及大体积 MP4 慢速回传，自动扩容单任务超时上限（最高 3600s）
+    timeout = min(3600, max(base_timeout, 1800 + req_dur * 30)) if (not req.timeout and req_dur > 10) else base_timeout
     task = store.create_task("video", req.prompt)
-    store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)
-
-    store.update_task(task["id"], progress=10)
+    store.update_task(
+        task["id"],
+        api_prompt=prompt,
+        duration=req_dur,
+        queue_elapsed=0.0,
+        progress=10,
+        stage_text="排队等待号池空闲账号槽位...",
+    )
 
     def worker():
         timing = TaskTiming(store, task["id"])
         def _on_acquired():
             timing.acquired()
-            store.update_task(task["id"], progress=15)
+            store.update_task(
+                task["id"],
+                progress=15,
+                stage_text="已分配 Muse 账号，正在上传参考素材并发送生成指令...",
+            )
         try:
-            def prog_cb(p):
-                store.update_task(task["id"], progress=p)
+            def prog_cb(p, stage_text: str = ""):
+                extra_fields = {"stage_text": stage_text} if stage_text else {}
+                store.update_task(task["id"], progress=p, **extra_fields)
             res, acc_id = _run_generation(prompt, "video", timeout, account_id=req.account_id or None,
                                           on_progress=prog_cb,
                                           reference_images=ref_images, on_acquired=_on_acquired, on_account=timing.account,
                                           on_queue=timing.queued, on_error=timing.error,
                                           thread_url=req.thread_url or None)
             vurl = media_url(res["filename"])
-            store.update_task(task["id"], status="completed", progress=100, account=acc_id,
+            store.update_task(task["id"], status="completed", progress=100, stage_text="", account=acc_id,
                               **timing.finish(),
                               url=vurl,
                               thread_url=res.get("thread_url") or "",
@@ -1806,75 +1857,127 @@ def get_video(task_id: str, _=Depends(auth)):
 
 
 class MuseFollowupRequest(BaseModel):
-    thread_url: str
-    prompt: str
+    thread_url: str | None = None
+    prompt: str = ""
     account_id: str | None = None
-    expect: str = "video"
+    expect: str = "any"
+    images: list | None = None
+    sync_only: bool = False
     timeout: int | None = None
 
 
 @app.post("/v1/muse/followup")
 async def create_muse_followup(req: MuseFollowupRequest, _=Depends(auth)):
-    """[Muse Studio] 在原 Muse 对话线程中继续发消息/改稿/重做，无需离开画布。"""
+    """[Muse Studio] 在 Muse 对话线程中自由多轮对话（支持新建线程或续接原线程、支持上传参考图、完整返回多气泡与多份视频/图片/音频）。"""
     thread_url = (req.thread_url or "").strip()
+    if thread_url and "/thread/" not in thread_url:
+        thread_url = ""
     prompt = (req.prompt or "").strip()
-    if not thread_url or "/thread/" not in thread_url:
-        raise HTTPException(400, "缺少有效的 Muse 线程地址（thread_url）")
-    if not prompt:
+    if req.sync_only:
+        if not thread_url:
+            raise HTTPException(400, "同步原线程历史需要有效的 thread_url")
+    elif not prompt:
         raise HTTPException(400, "对话内容不能为空")
-    expect = "image" if (req.expect or "").strip().lower() == "image" else "video"
-    timeout = req.timeout or (CFG.image_timeout if expect == "image" else CFG.video_timeout)
-    task = store.create_task(expect, prompt)
-    store.update_task(task["id"], api_prompt=prompt, thread_url=thread_url,
-                      account=req.account_id or "", queue_elapsed=0.0, progress=10)
+
+    ref_images = await asyncio.to_thread(_prepare_reference_images, req.images or []) if req.images else []
+    base_followup_timeout = 180 if req.sync_only else max(CFG.video_timeout, 2400)
+    timeout = req.timeout or base_followup_timeout
+    task = store.create_task("followup", prompt or "[同步原线程对话]")
+    store.update_task(
+        task["id"],
+        api_prompt=prompt,
+        thread_url=thread_url,
+        account=req.account_id or "",
+        queue_elapsed=0.0,
+        progress=10,
+        stage_text="正在读取原 Muse 线程记录..." if req.sync_only else ("排队等待原线程账号空闲..." if thread_url else "排队分配 Muse 对话账号..."),
+    )
 
     def worker():
         timing = TaskTiming(store, task["id"])
         def _on_acquired():
             timing.acquired()
-            store.update_task(task["id"], progress=15)
-        try:
-            def prog_cb(p):
-                store.update_task(task["id"], progress=p)
-            res, acc_id = _run_generation(
-                prompt, expect, timeout, account_id=req.account_id or None,
-                on_progress=prog_cb, on_acquired=_on_acquired,
-                on_account=timing.account, on_queue=timing.queued, on_error=timing.error,
-                thread_url=thread_url, allow_text_only=True,
+            store.update_task(
+                task["id"],
+                progress=15,
+                stage_text="正在拉取原线程全部气泡..." if req.sync_only else ("已接入原 Muse 对话线程，正在发送消息..." if thread_url else "已新建 Muse 对话线程，正在发送消息..."),
             )
-            if res.get("kind") == "text" or not res.get("filename"):
-                store.update_task(
-                    task["id"], status="completed", progress=100, account=acc_id,
-                    **timing.finish(),
-                    media_kind="text",
-                    thread_url=res.get("thread_url") or thread_url,
-                    reply_text=res.get("reply_text") or "",
-                    options=res.get("options") or [],
-                )
-            else:
-                murl = media_url(res["filename"])
-                store.update_task(
-                    task["id"], status="completed", progress=100, account=acc_id,
-                    **timing.finish(),
-                    media_kind=res.get("kind") or expect,
-                    url=murl,
-                    thread_url=res.get("thread_url") or thread_url,
-                    reply_text=res.get("reply_text") or "",
-                    options=res.get("options") or [],
-                    result={"url": murl, "filename": res["filename"],
-                            "bytes": res["size"], "kind": res.get("kind") or expect},
-                )
+        try:
+            def prog_cb(p, stage_text: str = ""):
+                extra_fields = {"stage_text": stage_text} if stage_text else {}
+                store.update_task(task["id"], progress=p, **extra_fields)
+            res, acc_id = _run_generation(
+                prompt,
+                "followup",
+                timeout,
+                account_id=req.account_id or None,
+                reference_images=ref_images,
+                on_progress=prog_cb,
+                on_acquired=_on_acquired,
+                on_account=timing.account,
+                on_queue=timing.queued,
+                on_error=timing.error,
+                thread_url=thread_url or None,
+                allow_text_only=True,
+                sync_only=req.sync_only,
+            )
+            raw_media = res.get("media_items") or []
+            enriched_media = []
+            for m in raw_media:
+                fn = m.get("filename") or ""
+                if not fn:
+                    continue
+                enriched_media.append({
+                    "kind": m.get("kind") or "image",
+                    "url": media_url(fn),
+                    "filename": fn,
+                    "bytes": m.get("size") or 0,
+                    "mime": m.get("mime") or "",
+                    "w": m.get("w") or 0,
+                    "h": m.get("h") or 0,
+                })
+            primary_m = enriched_media[0] if enriched_media else None
+            store.update_task(
+                task["id"],
+                status="completed",
+                progress=100,
+                stage_text="",
+                account=acc_id,
+                **timing.finish(),
+                media_kind=primary_m["kind"] if primary_m else (res.get("kind") or "text"),
+                url=primary_m["url"] if primary_m else None,
+                thread_url=res.get("thread_url") or thread_url,
+                reply_text=res.get("reply_text") or "",
+                bubbles=res.get("bubbles") or [],
+                media_items=enriched_media,
+                steps=res.get("steps") or [],
+                history=res.get("history") or [],
+                options=res.get("options") or [],
+                **(
+                    {"result": {
+                        "url": primary_m["url"],
+                        "filename": primary_m["filename"],
+                        "bytes": primary_m["bytes"],
+                        "kind": primary_m["kind"],
+                    }}
+                    if primary_m
+                    else {}
+                ),
+            )
         except MuseNeedInputError as exc:
             store.update_task(
-                task["id"], status="completed", progress=100, account=exc.account_id or req.account_id or "",
+                task["id"], status="completed", progress=100, stage_text="", account=exc.account_id or req.account_id or "",
                 **timing.finish(),
                 media_kind="text",
                 thread_url=exc.thread_url or thread_url,
                 reply_text=exc.reply_text or str(exc),
+                bubbles=[exc.reply_text or str(exc)],
+                media_items=[],
+                steps=[{"type": "text", "text": exc.reply_text or str(exc)}],
                 options=exc.options or [],
             )
         except Exception as exc:  # noqa: BLE001
-            store.update_task(task["id"], status="failed", **timing.finish(), error=str(exc))
+            store.update_task(task["id"], status="failed", stage_text="", **timing.finish(), error=str(exc))
 
     threading.Thread(target=worker, daemon=True).start()
     return {"id": task["id"], "task_id": task["id"], "status": "queued", "progress": 10}
@@ -2020,7 +2123,7 @@ def create_ecommerce_job(req: EcommerceJobCreateRequest, _=Depends(auth)):
             "voiceover": s.voiceover,
             "ref_image_url": s.ref_image_url,
             "keyframe_url": s.keyframe_url,
-            "duration": max(3, min(10, int(s.duration or 6))),
+            "duration": max(3, min(60, int(s.duration or 6))),
             "same_scene_as_prev": bool(s.same_scene_as_prev) if i > 0 else False,
             "status": "pending",
             "elapsed_sec": 0.0,

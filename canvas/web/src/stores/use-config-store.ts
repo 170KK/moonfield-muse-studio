@@ -4,6 +4,7 @@ import { persist } from "zustand/middleware";
 import { nanoid } from "nanoid";
 
 import i18n from "@/i18n";
+import { VIDEO_SECONDS_MAX, VIDEO_SECONDS_MIN } from "@/lib/media-size";
 
 export type ApiCallFormat = "openai" | "gemini";
 export type ModelCapability = "image" | "video" | "text" | "audio";
@@ -289,7 +290,7 @@ export const useConfigStore = create<ConfigStore>()(
                         audioSpeed: config.audioSpeed || defaultConfig.audioSpeed,
                         audioInstructions: config.audioInstructions || "",
                         reasoningEffort: config.reasoningEffort || "auto",
-                        videoSeconds: String(Math.max(1, Math.min(10, Math.floor(Number(config.videoSeconds) || 6)))),
+                        videoSeconds: String(Math.max(VIDEO_SECONDS_MIN, Math.min(VIDEO_SECONDS_MAX, Math.floor(Number(config.videoSeconds) || 6)))),
                         vquality: config.vquality || "720",
                         videoFps: String(Math.max(30, Math.min(60, Math.floor(Number(config.videoFps) || 30)))),
                         videoGenerateAudio: config.videoGenerateAudio || "true",

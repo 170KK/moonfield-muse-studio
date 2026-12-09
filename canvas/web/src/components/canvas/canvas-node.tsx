@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
-import { ChevronRight, Copy, CopyPlus, Download, Group, Image as ImageIcon, Loader2, Music2, Play, Puzzle, RefreshCw, Star, Trash2, Video } from "lucide-react";
+import { ChevronRight, Copy, CopyPlus, Download, Group, Image as ImageIcon, Loader2, Music2, Play, Puzzle, RefreshCw, Star, Trash2, Video, Volume2, VolumeX } from "lucide-react";
 
 import { canvasThemes } from "@/lib/canvas-theme";
 import { formatBytes } from "@/lib/image-utils";
@@ -725,10 +725,12 @@ function EmptyImageContent({ theme }: NodeContentRendererProps) {
 function CanvasVideoPlayer({ src, className, nodeId, onDoubleClick }: { src: string; className?: string; nodeId?: string; onDoubleClick?: (event: React.MouseEvent) => void }) {
     const [isPlaying, setIsPlaying] = useState(false);
     const [isFullscreen, setIsFullscreen] = useState(false);
+    const [isMuted, setIsMuted] = useState(false);
     const videoRef = useRef<HTMLVideoElement | null>(null);
 
     useEffect(() => {
         setIsPlaying(false);
+        setIsMuted(false);
     }, [src]);
 
     useEffect(() => {
@@ -742,6 +744,31 @@ function CanvasVideoPlayer({ src, className, nodeId, onDoubleClick }: { src: str
 
     const showNativeControls = isPlaying || isFullscreen;
 
+    const handleStartPlay = (event: React.MouseEvent) => {
+        event.stopPropagation();
+        const el = videoRef.current;
+        if (!el) return;
+        el.muted = false;
+        if (el.volume === 0) el.volume = 1;
+        setIsMuted(false);
+        void el.play().catch(() => {
+            // 极端情况下若浏览器策略拦截有声播放，降级播放并点亮静音按钮提示用户点一下开声
+            el.muted = true;
+            setIsMuted(true);
+            void el.play();
+        });
+    };
+
+    const handleToggleMute = (event: React.MouseEvent) => {
+        event.stopPropagation();
+        const el = videoRef.current;
+        if (!el) return;
+        const nextMuted = !(el.muted || el.volume === 0);
+        el.muted = nextMuted;
+        if (!nextMuted && el.volume === 0) el.volume = 1;
+        setIsMuted(nextMuted);
+    };
+
     return (
         <div className="relative h-full w-full" onDoubleClick={onDoubleClick}>
             <video
@@ -752,8 +779,17 @@ function CanvasVideoPlayer({ src, className, nodeId, onDoubleClick }: { src: str
                 preload="auto"
                 className={`${className || "h-full w-full bg-black object-contain"} ${showNativeControls ? "" : "pointer-events-none"}`}
                 data-canvas-video={nodeId}
+                onMouseDown={(event) => {
+                    if (showNativeControls) event.stopPropagation();
+                }}
+                onPointerDown={(event) => {
+                    if (showNativeControls) event.stopPropagation();
+                }}
                 onLoadedMetadata={(event) => {
                     const el = event.currentTarget;
+                    el.muted = false;
+                    if (el.volume === 0) el.volume = 1;
+                    setIsMuted(false);
                     if (!isPlaying && el.currentTime === 0) {
                         try {
                             el.currentTime = 0.01;
@@ -762,10 +798,37 @@ function CanvasVideoPlayer({ src, className, nodeId, onDoubleClick }: { src: str
                         }
                     }
                 }}
-                onPlay={() => setIsPlaying(true)}
+                onVolumeChange={(event) => {
+                    const el = event.currentTarget;
+                    setIsMuted(el.muted || el.volume === 0);
+                }}
+                onPlay={(event) => {
+                    const el = event.currentTarget;
+                    setIsMuted(el.muted || el.volume === 0);
+                    setIsPlaying(true);
+                }}
                 onPause={() => setIsPlaying(false)}
                 onEnded={() => setIsPlaying(false)}
             />
+            {isPlaying && !isFullscreen ? (
+                <button
+                    type="button"
+                    aria-label={isMuted ? "取消静音" : "静音"}
+                    title={isMuted ? "当前已静音，点击开启声音" : "声音已开启，点击静音"}
+                    className="pointer-events-auto absolute left-2.5 top-2.5 z-20 flex size-8 cursor-pointer items-center justify-center rounded-full border shadow-md backdrop-blur-md transition hover:scale-105"
+                    style={{
+                        background: isMuted ? "rgba(239, 68, 68, 0.82)" : "rgba(15, 23, 42, 0.62)",
+                        borderColor: "rgba(255, 255, 255, 0.35)",
+                        color: "#ffffff",
+                    }}
+                    onMouseDown={(event) => event.stopPropagation()}
+                    onPointerDown={(event) => event.stopPropagation()}
+                    onDoubleClick={(event) => event.stopPropagation()}
+                    onClick={handleToggleMute}
+                >
+                    {isMuted ? <VolumeX className="size-4" /> : <Volume2 className="size-4" />}
+                </button>
+            ) : null}
             {!isPlaying && !isFullscreen ? (
                 <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
                     <button
@@ -780,10 +843,7 @@ function CanvasVideoPlayer({ src, className, nodeId, onDoubleClick }: { src: str
                         onMouseDown={(event) => event.stopPropagation()}
                         onPointerDown={(event) => event.stopPropagation()}
                         onDoubleClick={(event) => event.stopPropagation()}
-                        onClick={(event) => {
-                            event.stopPropagation();
-                            void videoRef.current?.play();
-                        }}
+                        onClick={handleStartPlay}
                     >
                         <Play className="size-5 translate-x-[1px] fill-current" />
                     </button>
@@ -812,6 +872,13 @@ function VideoNodeContent({ node, theme, scale, batchExpanded, onToggleBatch, on
     const primaryVideoId = node.metadata?.primaryVideoId || videos[0]?.id;
     const primaryVideo = videos.find((v) => v.id === primaryVideoId);
     const primaryContent = primaryVideo?.content || node.metadata?.content;
+    const targetSeconds = Math.max(1, Math.floor(Number(node.metadata?.seconds) || 6));
+    useEffect(() => {
+        if (primaryContent) {
+            loadingStartTimes.delete(node.id);
+            if (primaryVideo?.id) loadingStartTimes.delete(primaryVideo.id);
+        }
+    }, [node.id, primaryContent, primaryVideo?.id]);
 
     if (!primaryContent && !isBatchRoot)
         return (
@@ -845,11 +912,12 @@ function VideoNodeContent({ node, theme, scale, batchExpanded, onToggleBatch, on
                 {primaryContent ? (
                     <CanvasVideoPlayer src={primaryContent} className="h-full w-full rounded-[18px] bg-black object-contain" nodeId={node.id} />
                 ) : (
-                    <div className="flex h-full w-full flex-col items-center justify-center gap-2.5 px-4 text-center" style={{ background: theme.node.fill, color: theme.node.activeStroke }}>
-                        <div className="size-10 animate-spin rounded-full border-2" style={{ borderColor: theme.node.stroke, borderTopColor: theme.node.activeStroke }} />
-                        <span className="text-[10px] tracking-[0.2em]">{t("canvas.node.generating")}</span>
-                        <GeneratingElapsed trackKey={primaryVideo?.id || node.id} hint="视频生成/轮询中 · 点下方停止可取消" />
-                    </div>
+                    <VideoGeneratingStatus
+                        trackKey={primaryVideo?.id || node.id}
+                        targetSeconds={targetSeconds}
+                        progress={primaryVideo?.progress ?? node.metadata?.progress}
+                        stageText={primaryVideo?.stageText || node.metadata?.stageText}
+                    />
                 )}
             </div>
             {isBatchRoot ? (
@@ -932,15 +1000,17 @@ function ExpandedVideoCard({
         >
             {video.content ? (
                 <CanvasVideoPlayer src={video.content} className="h-full w-full bg-black object-contain" />
+            ) : isLoading ? (
+                <VideoGeneratingStatus
+                    trackKey={video.id}
+                    targetSeconds={Math.max(1, Math.floor(Number(node.metadata?.seconds) || 6))}
+                    progress={video.progress ?? node.metadata?.progress}
+                    stageText={video.stageText || node.metadata?.stageText}
+                />
             ) : (
                 <div className="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center" style={{ background: theme.node.fill, color: isError ? theme.node.text : theme.node.activeStroke }}>
                     {isError ? (
                         <span className="text-xs leading-5 text-red-400">{video.errorDetails || t("canvas.node.failed")}</span>
-                    ) : isLoading ? (
-                        <>
-                            <div className="size-10 animate-spin rounded-full border-2" style={{ borderColor: theme.node.stroke, borderTopColor: theme.node.activeStroke }} />
-                            <span className="text-[10px] tracking-[0.2em]">{t("canvas.node.generating")}</span>
-                        </>
                     ) : null}
                 </div>
             )}
@@ -1195,6 +1265,127 @@ function BatchImageFailureActions({ placement, onRetry, onDelete }: { placement:
 }
 
 const loadingStartTimes = new Map<string, number>();
+
+function formatElapsedDuration(sec: number) {
+    if (sec < 60) return `${sec}s`;
+    const mins = Math.floor(sec / 60);
+    const rem = sec % 60;
+    return `${mins}分${String(rem).padStart(2, "0")}秒`;
+}
+
+function VideoGeneratingStatus({
+    trackKey,
+    targetSeconds,
+    progress,
+    stageText,
+}: {
+    trackKey: string;
+    targetSeconds: number;
+    progress?: number;
+    stageText?: string;
+}) {
+    const theme = canvasThemes[useThemeStore((state) => state.theme)];
+    const { t, i18n } = useTranslation();
+    const isEn = i18n.resolvedLanguage?.startsWith("en") ?? false;
+    const startMs = useMemo(() => {
+        const existing = loadingStartTimes.get(trackKey);
+        if (existing) return existing;
+        const now = Date.now();
+        loadingStartTimes.set(trackKey, now);
+        return now;
+    }, [trackKey]);
+
+    const [sec, setSec] = useState(() => Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+    useEffect(() => {
+        setSec(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+        const timer = window.setInterval(() => {
+            setSec(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+        }, 1000);
+        return () => window.clearInterval(timer);
+    }, [startMs]);
+
+    const isLongVideo = targetSeconds > 10;
+    const isTransferStage = (progress ?? 0) >= 85;
+    const pct = typeof progress === "number" && progress > 0 ? Math.min(99, Math.max(5, Math.round(progress))) : undefined;
+    const resolvedStage =
+        stageText ||
+        (sec < 12
+            ? isEn
+                ? "Submitting task to Muse..."
+                : "正在提交任务并唤醒 Muse 线程..."
+            : isLongVideo
+              ? isEn
+                  ? `Rendering ${targetSeconds}s long video in cloud...`
+                  : `Muse 正在云端分段生成 ${targetSeconds}s 长视频...`
+              : isEn
+                ? "Muse is rendering video frames..."
+                : "Muse 正在云端渲染视频画面...");
+
+    const showSlowBanner = isLongVideo || isTransferStage || sec >= 40;
+    const slowBannerText = isTransferStage
+        ? isEn
+            ? "📦 Large video file is transferring back slowly — backend is actively pulling, please wait"
+            : "📦 视频已出片，大文件回传较慢 · 后台正在全力拉取，请勿关闭"
+        : isLongVideo
+          ? isEn
+              ? `⏳ ${targetSeconds}s long video: cloud stitching & file return take several minutes — actively working`
+              : `⏳ ${targetSeconds}s 长视频分段合成与回传较慢 · 后台正在持续干活，请耐心等待`
+          : isEn
+            ? "⏳ Cloud rendering & video transfer in progress — backend is actively working"
+            : "⏳ 云端渲染与回传需要一点时间 · 后台正在正常干活，请稍候";
+
+    return (
+        <div
+            className="flex h-full w-full flex-col items-center justify-center gap-2 px-3.5 py-3 text-center"
+            style={{ background: theme.node.fill, color: theme.node.activeStroke }}
+        >
+            <div className="relative grid size-10 shrink-0 place-items-center">
+                <div
+                    className="size-10 animate-spin rounded-full border-2"
+                    style={{
+                        borderColor: theme.node.stroke,
+                        borderTopColor: isTransferStage ? "#f59e0b" : theme.node.activeStroke,
+                    }}
+                />
+                {pct !== undefined ? <span className="absolute text-[9px] font-semibold tabular-nums">{pct}%</span> : null}
+            </div>
+            <div className="flex items-center gap-1.5 text-[10px] font-medium tracking-wide">
+                <span>{t("canvas.node.generating")}</span>
+                <span className="opacity-60">·</span>
+                <span className="rounded bg-white/10 px-1.5 py-0.5 text-[9px] font-semibold">{targetSeconds}s</span>
+            </div>
+            {pct !== undefined ? (
+                <div className="h-1.5 w-full max-w-[168px] overflow-hidden rounded-full" style={{ background: theme.node.stroke }}>
+                    <div
+                        className="h-full rounded-full transition-all duration-500"
+                        style={{
+                            width: `${pct}%`,
+                            background: isTransferStage ? "#f59e0b" : theme.node.activeStroke,
+                        }}
+                    />
+                </div>
+            ) : null}
+            <div className="text-[10px] tabular-nums opacity-85">
+                {isEn ? `Elapsed ${formatElapsedDuration(sec)}` : `已运行 ${formatElapsedDuration(sec)}`}
+            </div>
+            <div className="max-w-[196px] text-[10px] leading-snug opacity-90" style={{ color: theme.node.text }}>
+                {resolvedStage}
+            </div>
+            {showSlowBanner ? (
+                <div
+                    className="mt-0.5 max-w-[204px] rounded-lg border px-2 py-1 text-[9.5px] leading-snug"
+                    style={{
+                        borderColor: "rgba(245, 158, 11, 0.38)",
+                        background: "rgba(245, 158, 11, 0.11)",
+                        color: "#fbbf24",
+                    }}
+                >
+                    {slowBannerText}
+                </div>
+            ) : null}
+        </div>
+    );
+}
 
 function GeneratingElapsed({ trackKey, hint }: { trackKey?: string; hint?: string }) {
     const startMs = useMemo(() => {

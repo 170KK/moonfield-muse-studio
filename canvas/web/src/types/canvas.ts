@@ -54,6 +54,8 @@ export type CanvasNodeVideo = {
     naturalHeight: number;
     bytes: number;
     mimeType: string;
+    progress?: number;
+    stageText?: string;
 };
 
 export type MuseChatMessage = {
@@ -62,7 +64,9 @@ export type MuseChatMessage = {
     text: string;
     options?: string[];
     mediaUrl?: string;
-    mediaKind?: "video" | "image";
+    mediaKind?: "video" | "image" | "audio";
+    targetCanvasNodeId?: string;
+    attachedImages?: string[];
     createdAt: string;
 };
 
@@ -112,6 +116,8 @@ export type CanvasNodeMetadata = {
     durationMs?: number;
     videoTaskId?: string;
     videoTaskProvider?: "openai" | "gemini";
+    progress?: number;
+    stageText?: string;
     museThreadUrl?: string;
     museAccountId?: string;
     museReplyText?: string;

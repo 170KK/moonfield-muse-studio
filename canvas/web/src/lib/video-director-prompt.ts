@@ -648,7 +648,7 @@ export function parseDirectorWorkflowJson(text: string): DirectorStructuredWorkf
                                   .map((x, idx) => ({
                                       id: x.id || `S${String(idx + 1).padStart(2, "0")}`,
                                       title: x.title || `第 ${idx + 1} 段`,
-                                      duration: Math.min(10, Math.max(5, Number(x.duration) || 10)),
+                                      duration: Math.min(60, Math.max(3, Number(x.duration) || 10)),
                                       prompt: String(x.prompt || x.enPrompt || ""),
                                       enPrompt: x.enPrompt ? String(x.enPrompt) : undefined,
                                       negativePrompt: x.negativePrompt ? String(x.negativePrompt) : fallbackNeg,

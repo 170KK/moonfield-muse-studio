@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { BookOpen, Bot, Clapperboard, Download, Home, Images, Menu, PanelLeftClose, PanelLeftOpen, Plus, Redo2, ShoppingBag, Trash2, Undo2, Upload } from "lucide-react";
+import { BookOpen, Bot, Clapperboard, Download, Home, Images, Menu, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Redo2, ShoppingBag, Trash2, Undo2, Upload } from "lucide-react";
 import { Button, Dropdown, Modal, Tooltip } from "antd";
 import { useTranslation } from "react-i18next";
 
@@ -34,6 +34,7 @@ export function CanvasTopBar({
     onOpenDirector,
     onOpenEcommerceVideo,
     onOpenPromptLibrary,
+    onOpenMuseChat,
     onOpenBatchDownload,
 }: {
     title: string;
@@ -60,6 +61,7 @@ export function CanvasTopBar({
     onOpenDirector?: () => void;
     onOpenEcommerceVideo?: () => void;
     onOpenPromptLibrary?: () => void;
+    onOpenMuseChat?: () => void;
     onOpenBatchDownload?: () => void;
 }) {
     const colorTheme = useThemeStore((state) => state.theme);
@@ -149,6 +151,17 @@ export function CanvasTopBar({
                 <div className="pointer-events-auto flex items-center gap-1.5">
                     <UserStatusActions variant="canvas" onOpenShortcuts={() => setShortcutsOpen(true)} onOpenPlugins={onOpenPlugins} />
                     <span className="h-6 w-px" style={{ background: theme.toolbar.border }} />
+                    {onOpenMuseChat ? (
+                        <Button
+                            type="text"
+                            className="!h-10 !rounded-xl !px-3 !font-medium"
+                            style={{ background: theme.toolbar.panel, color: theme.node.text, boxShadow: "0 10px 30px rgba(28,25,23,.10)" }}
+                            icon={<MessageSquare className="size-4 text-sky-500" />}
+                            onClick={onOpenMuseChat}
+                        >
+                            Muse 对话
+                        </Button>
+                    ) : null}
                     {onOpenPromptLibrary ? (
                         <Button
                             type="text"

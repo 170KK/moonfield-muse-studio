@@ -174,3 +174,169 @@ export function focusViewportForNode(node: Pick<CanvasNodeData, "position" | "wi
     const groupTop = slack * (below > 0 && slack > 0 ? 0.75 : 0.5);
     return { x: size.width / 2 - nodeCenterX * k, y: groupTop + groupHeight / 2 - nodeCenterY * k - (below - above) / 2, k };
 }
+
+export type BlankPlacementOptions = {
+    padX?: number;
+    padTop?: number;
+    padBottom?: number;
+};
+
+type ObstacleRect = { left: number; top: number; right: number; bottom: number };
+
+function buildNodeObstacleRect(node: CanvasNodeData): ObstacleRect {
+    let left = node.position.x;
+    let top = node.position.y - 48; // 预留节点顶部标题胶囊与 Group 标题栏高度
+    let right = node.position.x + node.width;
+    const bottom = node.position.y + node.height;
+
+    const batchCount = Math.max(
+        node.metadata?.images?.length || 0,
+        node.metadata?.videos?.length || 0,
+        node.metadata?.texts?.length || 0,
+    );
+    if (batchCount > 1) {
+        const cols = Math.min(batchCount, 4);
+        const rows = Math.ceil(batchCount / cols);
+        right = Math.max(right, node.position.x + cols * (node.width + 18) - 18);
+        top = Math.min(top, node.position.y - (rows - 1) * (node.height + 18) - 48);
+    }
+    return { left, top, right, bottom };
+}
+
+/**
+ * 在无限画布上为新节点/节点链寻找真正无遮挡的空白区域左上角坐标。
+ * 同时避让已有节点、Group 分组框、批量展开卡片，并为节点下方弹出的提示词输入面板预留缓冲空间。
+ */
+export function findBlankCanvasRect(
+    existingNodes: CanvasNodeData[],
+    blockWidth: number,
+    blockHeight: number,
+    preferredCenter: { x: number; y: number },
+    options?: BlankPlacementOptions,
+): { x: number; y: number; moved: boolean } {
+    const cand0 = {
+        x: Math.round(preferredCenter.x - blockWidth / 2),
+        y: Math.round(preferredCenter.y - blockHeight / 2),
+    };
+    if (!existingNodes.length) {
+        return { ...cand0, moved: false };
+    }
+
+    const padX = options?.padX ?? 160;
+    const padTop = options?.padTop ?? 130;
+    const padBottom = options?.padBottom ?? 260;
+
+    const obstacles = existingNodes.map(buildNodeObstacleRect);
+
+    const isFree = (x: number, y: number) => {
+        const cLeft = x - padX;
+        const cRight = x + blockWidth + padX;
+        const cTop = y - padTop;
+        const cBottom = y + blockHeight + padBottom;
+        for (let i = 0; i < obstacles.length; i += 1) {
+            const obs = obstacles[i];
+            if (cRight > obs.left && cLeft < obs.right && cBottom > obs.top && cTop < obs.bottom) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (isFree(cand0.x, cand0.y)) {
+        return { ...cand0, moved: false };
+    }
+
+    const candidates: Array<{ x: number; y: number }> = [];
+
+    // 1. 优先尝试当前视野附近节点簇的右侧与下方整齐对齐空白位
+    const nearbyRadiusX = 1800;
+    const nearbyRadiusY = 1400;
+    const nearbyObs = obstacles.filter(
+        (o) =>
+            o.right >= preferredCenter.x - nearbyRadiusX &&
+            o.left <= preferredCenter.x + nearbyRadiusX &&
+            o.bottom >= preferredCenter.y - nearbyRadiusY &&
+            o.top <= preferredCenter.y + nearbyRadiusY,
+    );
+    if (nearbyObs.length > 0) {
+        const local = nearbyObs.reduce(
+            (acc, o) => ({
+                left: Math.min(acc.left, o.left),
+                top: Math.min(acc.top, o.top),
+                right: Math.max(acc.right, o.right),
+                bottom: Math.max(acc.bottom, o.bottom),
+            }),
+            { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity },
+        );
+        const rightX = Math.round(local.right + padX + 40);
+        const clampedCenterY = Math.round(
+            Math.max(local.top + 48, Math.min(Math.max(local.top + 48, local.bottom - blockHeight), cand0.y)),
+        );
+        candidates.push(
+            { x: rightX, y: clampedCenterY },
+            { x: rightX, y: Math.round(local.top + 48) },
+            { x: Math.round(Math.max(local.left, cand0.x)), y: Math.round(local.bottom + padTop + 60) },
+            { x: Math.round(local.left), y: Math.round(local.bottom + padTop + 60) },
+        );
+    }
+
+    // 2. 围绕当前视口中心向外逐圈扫描最近的空白区域
+    const stepX = Math.max(240, Math.round((blockWidth + padX) * 0.65));
+    const stepY = Math.max(240, Math.round((blockHeight + padBottom) * 0.65));
+    for (let ring = 1; ring <= 8; ring += 1) {
+        for (let dy = -ring; dy <= ring; dy += 1) {
+            for (let dx = -ring; dx <= ring; dx += 1) {
+                if (Math.max(Math.abs(dx), Math.abs(dy)) !== ring) continue;
+                candidates.push({
+                    x: cand0.x + dx * stepX,
+                    y: cand0.y + dy * stepY,
+                });
+            }
+        }
+    }
+
+    // 3. 全局画布边界右侧与下方兜底位（数学上 100% 不与任何现有节点重叠）
+    const global = obstacles.reduce(
+        (acc, o) => ({
+            left: Math.min(acc.left, o.left),
+            top: Math.min(acc.top, o.top),
+            right: Math.max(acc.right, o.right),
+            bottom: Math.max(acc.bottom, o.bottom),
+        }),
+        { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity },
+    );
+    const globalRightX = Math.round(global.right + padX + 60);
+    candidates.push(
+        {
+            x: globalRightX,
+            y: Math.round(Math.max(global.top + 48, Math.min(global.bottom, cand0.y))),
+        },
+        { x: globalRightX, y: Math.round(global.top + 48) },
+        { x: Math.round(global.left), y: Math.round(global.bottom + padTop + 80) },
+    );
+
+    let best = { x: globalRightX, y: Math.round(global.top + 48) };
+    let bestScore = Infinity;
+
+    for (let i = 0; i < candidates.length; i += 1) {
+        const c = candidates[i];
+        if (!isFree(c.x, c.y)) continue;
+        const cx = c.x + blockWidth / 2;
+        const cy = c.y + blockHeight / 2;
+        const dist = Math.hypot(cx - preferredCenter.x, cy - preferredCenter.y);
+        // 轻微偏向向右或向下自然排布，避免默认跑到既有工作流左侧上游后方
+        const dirFactor =
+            cx >= preferredCenter.x - 40 && cy >= preferredCenter.y - 140
+                ? 0.85
+                : cx < preferredCenter.x - 220
+                  ? 1.25
+                  : 1.0;
+        const score = dist * dirFactor;
+        if (score < bestScore) {
+            bestScore = score;
+            best = c;
+        }
+    }
+
+    return { x: best.x, y: best.y, moved: true };
+}

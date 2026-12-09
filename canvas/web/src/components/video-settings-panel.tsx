@@ -18,6 +18,7 @@ const videoModeOptions = [
     { value: "reference", labelKey: "reference" },
 ];
 const fpsOptions = ["30", "48", "60"];
+const durationPresets = [5, 10, 15, 30, 45, 60] as const;
 
 export const videoResolutionOptions = resolutionOptions.map((item) => ({ value: item.value, label: item.label }));
 export const videoSizeOptions = videoRatioOptions.map((item) => ({ value: item.value, get label() { return item.value === "auto" ? i18n.t("settingsPanels.common.auto") : item.value; } }));
@@ -36,6 +37,7 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
     const isEn = i18nCtx.resolvedLanguage?.startsWith("en") ?? false;
     const seconds = Number(clampVideoSeconds(config.videoSeconds || "6"));
     const fps = String(Math.max(30, Math.min(60, Math.floor(Number(config.videoFps) || 30))));
+    const audioEnabled = !["false", "off", "0", "no"].includes(String(config.videoGenerateAudio ?? "true").trim().toLowerCase());
     const videoMode = normalizeVideoModeValue(config.videoMode);
     const resolution = parseVideoResolution(config.vquality);
     const selectedRatio = inferVideoRatio(config.size || "auto");
@@ -95,12 +97,48 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
                         })}
                     </div>
                 </SettingGroup>
-                <SettingGroup title={t("settingsPanels.video.seconds")} color={theme.node.muted}>
+                <SettingGroup title={isEn ? `${t("settingsPanels.video.seconds")} (1–60s)` : `${t("settingsPanels.video.seconds")}（最长支持 60s / 1分钟）`} color={theme.node.muted}>
                     <div className="flex items-center gap-3" onMouseDown={(event) => event.stopPropagation()}>
                         <Slider className="min-w-0 flex-1" min={VIDEO_SECONDS_MIN} max={VIDEO_SECONDS_MAX} step={1} value={seconds} onChange={(value) => onConfigChange("videoSeconds", String(Array.isArray(value) ? value[0] : value))} />
                         <SecondsInput value={seconds} theme={theme} onCommit={(value) => onConfigChange("videoSeconds", String(value))} />
                         <span className="shrink-0 text-sm" style={{ color: theme.node.muted }}>s</span>
                     </div>
+                    <div className="grid grid-cols-6 gap-1.5 pt-0.5" onMouseDown={(event) => event.stopPropagation()}>
+                        {durationPresets.map((preset) => {
+                            const active = seconds === preset;
+                            return (
+                                <button
+                                    key={preset}
+                                    type="button"
+                                    className="h-7 cursor-pointer rounded-lg border text-xs transition hover:opacity-85"
+                                    style={{
+                                        background: active ? theme.node.text : "transparent",
+                                        borderColor: active ? theme.node.text : theme.node.stroke,
+                                        color: active ? theme.node.panel : theme.node.text,
+                                        fontWeight: active ? 600 : 400,
+                                    }}
+                                    onMouseDown={(event) => event.stopPropagation()}
+                                    onClick={() => onConfigChange("videoSeconds", String(preset))}
+                                >
+                                    {preset === 60 ? (isEn ? "1m" : "1分钟") : `${preset}s`}
+                                </button>
+                            );
+                        })}
+                    </div>
+                    {seconds > 10 ? (
+                        <div
+                            className="rounded-xl border px-2.5 py-2 text-[11px] leading-relaxed"
+                            style={{
+                                borderColor: "rgba(245, 158, 11, 0.38)",
+                                background: "rgba(245, 158, 11, 0.10)",
+                                color: "#fbbf24",
+                            }}
+                        >
+                            {isEn
+                                ? `⏳ Long video (${seconds}s): cloud multi-segment rendering and large-file return transfer are slower. Live stage progress will be shown on the node — it is actively working.`
+                                : `⏳ 已选 ${seconds}s 长视频：Muse 云端分段合成及大体积成片回传速度较慢，生成时节点会实时展示阶段进度，后台正在持续干活，请耐心等待。`}
+                        </div>
+                    ) : null}
                 </SettingGroup>
                 <SettingGroup title={isEn ? "Frame Rate (30–60 fps)" : "帧率（最低 30fps · 最高 60fps）"} color={theme.node.muted}>
                     <div className="grid grid-cols-3 gap-2.5">
@@ -142,6 +180,23 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
                                 </OptionPill>
                             );
                         })()}
+                    </div>
+                </SettingGroup>
+                <SettingGroup title={isEn ? "Audio Output" : "原生声音（环境音 / 动作音效 / 人声）"} color={theme.node.muted}>
+                    <div className="grid grid-cols-1">
+                        <OptionPill
+                            selected={audioEnabled}
+                            theme={theme}
+                            onClick={() => onConfigChange("videoGenerateAudio", audioEnabled ? "false" : "true")}
+                        >
+                            {audioEnabled
+                                ? isEn
+                                    ? "🔊 Generate synchronized audio (ON)"
+                                    : "🔊 同步生成原生声音（已开启）"
+                                : isEn
+                                  ? "🔇 Silent video (Audio OFF)"
+                                  : "🔇 静音无声视频（已关闭，点击开启声音）"}
+                        </OptionPill>
                     </div>
                 </SettingGroup>
             </div>

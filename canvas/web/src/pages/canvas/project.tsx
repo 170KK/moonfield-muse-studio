@@ -9,7 +9,7 @@ import { requestEdit, requestGeneration, requestImageQuestion } from "@/services
 import { requestAudioGeneration, storeGeneratedAudio } from "@/services/api/audio";
 import { createVideoGenerationTask, isMuseNeedInputError, isVideoTaskFailed, openMuseInspectWindow, sendMuseFollowup, storeGeneratedVideo, waitForVideoGenerationTask } from "@/services/api/video";
 import { defaultConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
-import { ensureImagePreview, uploadImage } from "@/services/image-storage";
+import { ensureImagePreview, imageToDataUrl, uploadImage } from "@/services/image-storage";
 import { uploadMediaFile, type UploadedFile } from "@/services/file-storage";
 import { nanoid } from "nanoid";
 import { getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
@@ -59,7 +59,7 @@ import { buildCanvasResourceReferences, buildNodeMentionReferences, getGroupReso
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
 import { applyNodeConfigPatch, audioMetadata, buildAudioGenerationMetadata, buildImageGenerationMetadata, createCanvasNode, imageMetadata, videoMetadata } from "@/lib/canvas/canvas-node-factory";
 import { autoArrangeCanvasNodes } from "@/lib/canvas/canvas-auto-layout";
-import { applyGroupSelection, applyUngroupSelection, canGroupSelectedNodes, canUngroupSelectedNodes, collectGroupMemberNodes, findContainingGroupId, findGroupDropTarget, focusViewportForNode, getConnectionTargetAnchor, getGroupWrapRect, nodeBounds, normalizeConnection, snapNodesIntoGroup } from "@/lib/canvas/canvas-node-geometry";
+import { applyGroupSelection, applyUngroupSelection, canGroupSelectedNodes, canUngroupSelectedNodes, collectGroupMemberNodes, findBlankCanvasRect, findContainingGroupId, findGroupDropTarget, focusViewportForNode, getConnectionTargetAnchor, getGroupWrapRect, nodeBounds, normalizeConnection, snapNodesIntoGroup } from "@/lib/canvas/canvas-node-geometry";
 import {
     applyPromptParameters,
     audioExtension,
@@ -150,7 +150,7 @@ function applyGeneratedVideo(item: CanvasNodeData, video: UploadedFile, extra: C
         width: videoSize.width,
         height: videoSize.height,
         position: { x: item.position.x + item.width / 2 - videoSize.width / 2, y: item.position.y + item.height / 2 - videoSize.height / 2 },
-        metadata: { ...item.metadata, ...videoMetadata(video), ...extra },
+        metadata: { ...item.metadata, ...videoMetadata(video), progress: undefined, stageText: undefined, ...extra },
     };
 }
 
@@ -261,6 +261,8 @@ function InfiniteCanvasPage() {
     const [assetPickerOpen, setAssetPickerOpen] = useState(false);
     const [museChatNodeId, setMuseChatNodeId] = useState<string | null>(null);
     const [museChatSending, setMuseChatSending] = useState(false);
+    const [museChatSyncing, setMuseChatSyncing] = useState(false);
+    const [museChatStage, setMuseChatStage] = useState<{ progress?: number; stageText?: string }>({});
     const [ecommerceModalOpen, setEcommerceModalOpen] = useState(false);
     const [ecommerceEditingNodeId, setEcommerceEditingNodeId] = useState<string | null>(null);
     const [ecommerceDraftProject, setEcommerceDraftProject] = useState<EcommerceProjectState | null>(null);
@@ -367,6 +369,13 @@ function InfiniteCanvasPage() {
                 }
             }
 
+            setNodes((prev) =>
+                prev.map((item) =>
+                    item.id === nodeId
+                        ? { ...item, metadata: { ...item.metadata, progress: 8, stageText: "正在打包参考素材并提交至号池..." } }
+                        : item,
+                ),
+            );
             const task = await createVideoGenerationTask(config, prompt, images, {
                 signal,
                 videos,
@@ -375,9 +384,22 @@ function InfiniteCanvasPage() {
                 accountId: inheritedAccountId,
             });
             if (task.provider !== "plugin") {
-                setNodes((prev) => prev.map((item) => (item.id === nodeId ? { ...item, metadata: { ...item.metadata, videoTaskId: task.id, videoTaskProvider: task.provider === "gemini" ? "gemini" : "openai", model: config.model } } : item)));
+                setNodes((prev) => prev.map((item) => (item.id === nodeId ? { ...item, metadata: { ...item.metadata, videoTaskId: task.id, videoTaskProvider: task.provider === "gemini" ? "gemini" : "openai", model: config.model, progress: 12, stageText: "任务已入队，等待 Muse 账号响应..." } } : item)));
             }
-            const rawResult = await waitForVideoGenerationTask(config, task, { signal });
+            const rawResult = await waitForVideoGenerationTask(config, task, {
+                signal,
+                onProgress: ({ progress, stageText }) => {
+                    setNodes((prev) =>
+                        prev.map((item) => {
+                            if (item.id !== nodeId) return item;
+                            const nextProg = typeof progress === "number" ? progress : item.metadata?.progress;
+                            const nextStage = stageText || item.metadata?.stageText;
+                            if (nextProg === item.metadata?.progress && nextStage === item.metadata?.stageText) return item;
+                            return { ...item, metadata: { ...item.metadata, progress: nextProg, stageText: nextStage } };
+                        }),
+                    );
+                },
+            });
             const video = await storeGeneratedVideo(rawResult);
             const resolvedThreadUrl = rawResult.museThreadUrl || inheritedThreadUrl;
             const resolvedAccountId = rawResult.museAccountId || inheritedAccountId;
@@ -431,13 +453,19 @@ function InfiniteCanvasPage() {
     );
 
     const handleMuseFollowup = useCallback(
-        async (nodeId: string, text: string) => {
+        async (nodeId: string, text: string, chatImages?: string[]) => {
             const targetNode = nodesRef.current.find((n) => n.id === nodeId);
-            const threadUrl = targetNode?.metadata?.museThreadUrl;
-            if (!targetNode || !threadUrl) {
-                throw new Error("当前节点未绑定 Muse 对话线程");
+            if (!targetNode) {
+                throw new Error("未找到当前关联的画布节点");
             }
-            const userMsg = { id: nanoid(), role: "user" as const, text, createdAt: new Date().toISOString() };
+            const threadUrl = targetNode.metadata?.museThreadUrl || "";
+            const userMsg = {
+                id: nanoid(),
+                role: "user" as const,
+                text,
+                ...(chatImages?.length ? { attachedImages: chatImages } : {}),
+                createdAt: new Date().toISOString(),
+            };
             setNodes((prev) =>
                 prev.map((item) =>
                     item.id === nodeId
@@ -446,186 +474,468 @@ function InfiniteCanvasPage() {
                 ),
             );
             setMuseChatSending(true);
+            setMuseChatStage({ progress: 10, stageText: threadUrl ? "正在连接原 Muse 对话线程..." : "正在新建 Muse 对话线程..." });
             try {
-                const generationConfig = buildGenerationConfig(effectiveConfig, targetNode, "video");
-                const result = await sendMuseFollowup(generationConfig, {
-                    threadUrl,
-                    accountId: targetNode.metadata?.museAccountId,
-                    prompt: text,
-                    expect: targetNode.type === CanvasNodeType.Image ? "image" : "video",
-                });
-                if (result.kind === "video" && (result.blob || result.url)) {
-                    const stored = await storeGeneratedVideo({ blob: result.blob, url: result.url, mimeType: result.mimeType });
-                    const newSlotId = nanoid();
-                    const museMsg = {
-                        id: nanoid(),
-                        role: "muse" as const,
-                        text: result.replyText || "已按你的要求重新生成视频，并叠加保留在画布节点下。",
-                        mediaUrl: stored.url,
-                        mediaKind: "video" as const,
-                        createdAt: new Date().toISOString(),
+                // 若是尚未建线程的全新对话且用户未手动附图，自动把当前节点或上游关联的图片带给 Muse
+                const outboundImages: string[] = [...(chatImages || [])];
+                if (!threadUrl && outboundImages.length === 0) {
+                    const candidateImgNodes: CanvasNodeData[] = [];
+                    if (targetNode.type === CanvasNodeType.Image && targetNode.metadata?.content) {
+                        candidateImgNodes.push(targetNode);
+                    }
+                    connectionsRef.current
+                        .filter((c) => c.toNodeId === nodeId)
+                        .map((c) => nodesRef.current.find((n) => n.id === c.fromNodeId))
+                        .filter((n): n is CanvasNodeData => n?.type === CanvasNodeType.Image && Boolean(n.metadata?.content))
+                        .forEach((n) => candidateImgNodes.push(n));
+                    for (const imgNode of candidateImgNodes.slice(0, 4)) {
+                        try {
+                            const dUrl = await imageToDataUrl({
+                                id: imgNode.id,
+                                name: `${imgNode.title || "ref"}.png`,
+                                type: imgNode.metadata?.mimeType || "image/png",
+                                dataUrl: imgNode.metadata?.content || "",
+                                storageKey: imgNode.metadata?.storageKey,
+                            });
+                            if (dUrl) outboundImages.push(dUrl);
+                        } catch {
+                            // ignore failed ref hydration
+                        }
+                    }
+                }
+
+                const generationConfig = buildGenerationConfig(effectiveConfig, targetNode, targetNode.type === CanvasNodeType.Image ? "image" : "video");
+                const result = await sendMuseFollowup(
+                    generationConfig,
+                    {
+                        threadUrl: threadUrl || undefined,
+                        accountId: targetNode.metadata?.museAccountId,
+                        prompt: text,
+                        expect: "any",
+                        images: outboundImages.length ? outboundImages : undefined,
+                    },
+                    {
+                        onProgress: (info) => setMuseChatStage(info),
+                    },
+                );
+
+                const resolvedThreadUrl = result.threadUrl || threadUrl;
+                const resolvedAccountId = result.accountId || targetNode.metadata?.museAccountId;
+
+                // 逐项落盘 Muse 本轮产生的所有媒体，并将视频/图片自动展示到画布上！
+                const currentTarget = nodesRef.current.find((n) => n.id === nodeId) || targetNode;
+                let targetFilled = Boolean(currentTarget.metadata?.content);
+                let patchedTarget: CanvasNodeData | null = null;
+                const spawnedNodes: CanvasNodeData[] = [];
+                const spawnedConns: CanvasConnection[] = [];
+                let workingNodes = [...nodesRef.current];
+
+                const storedMediaByIdx = new Map<
+                    number,
+                    { url: string; kind: "video" | "image" | "audio"; canvasNodeId?: string }
+                >();
+
+                for (let idx = 0; idx < result.mediaItems.length; idx += 1) {
+                    const m = result.mediaItems[idx];
+                    const anchor = spawnedNodes[spawnedNodes.length - 1] || patchedTarget || currentTarget;
+                    const preferredRightCenter = {
+                        x: anchor.position.x + anchor.width + 180 + 180,
+                        y: anchor.position.y + anchor.height / 2,
                     };
-                    setNodes((prev) =>
-                        prev.map((item) => {
-                            if (item.id !== nodeId) return item;
-                            const existingVideos = item.metadata?.videos?.length
-                                ? item.metadata.videos
-                                : item.metadata?.content
-                                  ? [
-                                        {
-                                            id: item.metadata.primaryVideoId || nanoid(),
-                                            status: NODE_STATUS_SUCCESS,
-                                            content: item.metadata.content,
-                                            storageKey: item.metadata.storageKey,
-                                            naturalWidth: item.metadata.naturalWidth || item.width,
-                                            naturalHeight: item.metadata.naturalHeight || item.height,
-                                            bytes: item.metadata.bytes || 0,
-                                            mimeType: item.metadata.mimeType || "video/mp4",
-                                        },
-                                    ]
-                                  : [];
-                            const newVideoEntry = {
-                                id: newSlotId,
-                                status: NODE_STATUS_SUCCESS,
-                                content: stored.url,
-                                storageKey: stored.storageKey,
-                                naturalWidth: stored.width || item.width,
-                                naturalHeight: stored.height || item.height,
-                                bytes: stored.bytes,
-                                mimeType: stored.mimeType || "video/mp4",
-                            };
-                            const videos = [...existingVideos, newVideoEntry];
-                            const shouldPromote = !item.metadata?.content;
-                            if (shouldPromote) {
-                                return applyGeneratedVideo(item, stored, {
-                                    prompt: item.metadata?.prompt,
+
+                    if (m.kind === "video") {
+                        const stored = await storeGeneratedVideo({ blob: m.blob, url: m.url, mimeType: m.mimeType });
+                        if (currentTarget.type === CanvasNodeType.Video && !targetFilled) {
+                            const slotId = nanoid();
+                            patchedTarget = applyGeneratedVideo(currentTarget, stored, {
+                                prompt: currentTarget.metadata?.prompt || text,
+                                model: generationConfig.model,
+                                videos: [
+                                    {
+                                        id: slotId,
+                                        status: NODE_STATUS_SUCCESS,
+                                        content: stored.url,
+                                        storageKey: stored.storageKey,
+                                        naturalWidth: stored.width || currentTarget.width,
+                                        naturalHeight: stored.height || currentTarget.height,
+                                        bytes: stored.bytes,
+                                        mimeType: stored.mimeType || "video/mp4",
+                                    },
+                                ],
+                                primaryVideoId: slotId,
+                                ...(resolvedThreadUrl ? { museThreadUrl: resolvedThreadUrl } : {}),
+                                ...(resolvedAccountId ? { museAccountId: resolvedAccountId } : {}),
+                                ...(result.replyText ? { museReplyText: result.replyText } : {}),
+                            });
+                            targetFilled = true;
+                            workingNodes = workingNodes.map((n) => (n.id === nodeId ? patchedTarget! : n));
+                            storedMediaByIdx.set(idx, { url: stored.url, kind: "video", canvasNodeId: nodeId });
+                        } else {
+                            const vidSize = fitNodeSize(
+                                stored.width || m.width || NODE_DEFAULT_SIZE[CanvasNodeType.Video].width,
+                                stored.height || m.height || NODE_DEFAULT_SIZE[CanvasNodeType.Video].height,
+                                VIDEO_NODE_MAX_WIDTH,
+                                VIDEO_NODE_MAX_HEIGHT,
+                            );
+                            const blank = findBlankCanvasRect(workingNodes, vidSize.width, vidSize.height, preferredRightCenter);
+                            const newVidId = `video-muse-${Date.now()}-${idx}-${nanoid(4)}`;
+                            const slotId = nanoid();
+                            const newVidNode: CanvasNodeData = {
+                                id: newVidId,
+                                type: CanvasNodeType.Video,
+                                title: `Muse 对话生成视频 · ${text.slice(0, 18) || currentTarget.title}`,
+                                position: { x: blank.x, y: blank.y },
+                                width: vidSize.width,
+                                height: vidSize.height,
+                                metadata: {
+                                    ...videoMetadata(stored),
+                                    prompt: text,
                                     model: generationConfig.model,
-                                    videos,
-                                    primaryVideoId: newSlotId,
-                                    museThreadUrl: result.threadUrl || threadUrl,
-                                    museAccountId: result.accountId || item.metadata?.museAccountId,
-                                    museReplyText: result.replyText || item.metadata?.museReplyText,
-                                    museChatHistory: [...(item.metadata?.museChatHistory || []), museMsg],
-                                });
-                            }
-                            return {
-                                ...item,
-                                metadata: {
-                                    ...item.metadata,
-                                    status: NODE_STATUS_SUCCESS,
-                                    errorDetails: undefined,
-                                    videos,
-                                    primaryVideoId: item.metadata?.primaryVideoId || videos[0]?.id,
-                                    museThreadUrl: result.threadUrl || threadUrl,
-                                    museAccountId: result.accountId || item.metadata?.museAccountId,
-                                    museReplyText: result.replyText || item.metadata?.museReplyText,
-                                    museChatHistory: [...(item.metadata?.museChatHistory || []), museMsg],
-                                },
-                            };
-                        }),
-                    );
-                    setExpandedBatchNodeIds((current) => new Set(current).add(nodeId));
-                    message.success("Muse 已生成新版本并叠加到画布节点下方！");
-                } else if (result.kind === "image" && result.url) {
-                    const stored = await uploadImage(result.url);
-                    const imgId = nanoid();
-                    const museMsg = {
-                        id: nanoid(),
-                        role: "muse" as const,
-                        text: result.replyText || "已按你的选择生成图片，并叠加保留在画布节点下。",
-                        mediaUrl: stored.url,
-                        mediaKind: "image" as const,
-                        createdAt: new Date().toISOString(),
-                    };
-                    setNodes((prev) =>
-                        prev.map((item) => {
-                            if (item.id !== nodeId) return item;
-                            const existingImages = item.metadata?.images?.length
-                                ? item.metadata.images
-                                : item.metadata?.content
-                                  ? [
+                                    videos: [
                                         {
-                                            id: item.metadata.primaryImageId || nanoid(),
+                                            id: slotId,
                                             status: NODE_STATUS_SUCCESS,
-                                            content: item.metadata.content,
-                                            storageKey: item.metadata.storageKey,
-                                            naturalWidth: item.metadata.naturalWidth || item.width,
-                                            naturalHeight: item.metadata.naturalHeight || item.height,
-                                            bytes: item.metadata.bytes || 0,
-                                            mimeType: item.metadata.mimeType || "image/png",
+                                            content: stored.url,
+                                            storageKey: stored.storageKey,
+                                            naturalWidth: stored.width || vidSize.width,
+                                            naturalHeight: stored.height || vidSize.height,
+                                            bytes: stored.bytes,
+                                            mimeType: stored.mimeType || "video/mp4",
                                         },
-                                    ]
-                                  : [];
-                            const nextImage = {
-                                id: imgId,
-                                status: NODE_STATUS_SUCCESS,
-                                content: stored.url,
-                                storageKey: stored.storageKey,
-                                bytes: stored.bytes,
-                                mimeType: stored.mimeType,
-                                naturalWidth: stored.width,
-                                naturalHeight: stored.height,
-                            };
-                            const shouldPromote = !item.metadata?.content;
-                            return {
-                                ...item,
-                                metadata: {
-                                    ...item.metadata,
-                                    status: NODE_STATUS_SUCCESS,
-                                    errorDetails: undefined,
-                                    ...(shouldPromote
-                                        ? {
-                                              content: stored.url,
-                                              storageKey: stored.storageKey,
-                                              bytes: stored.bytes,
-                                              mimeType: stored.mimeType,
-                                              naturalWidth: stored.width,
-                                              naturalHeight: stored.height,
-                                          }
-                                        : {}),
-                                    images: [...existingImages, nextImage],
-                                    primaryImageId: shouldPromote ? imgId : item.metadata?.primaryImageId || existingImages[0]?.id,
-                                    museThreadUrl: result.threadUrl || threadUrl,
-                                    museAccountId: result.accountId || item.metadata?.museAccountId,
-                                    museReplyText: result.replyText || item.metadata?.museReplyText,
-                                    museChatHistory: [...(item.metadata?.museChatHistory || []), museMsg],
+                                    ],
+                                    primaryVideoId: slotId,
+                                    ...(resolvedThreadUrl ? { museThreadUrl: resolvedThreadUrl } : {}),
+                                    ...(resolvedAccountId ? { museAccountId: resolvedAccountId } : {}),
+                                    ...(result.replyText ? { museReplyText: result.replyText } : {}),
                                 },
                             };
-                        }),
-                    );
-                    setExpandedBatchNodeIds((current) => new Set(current).add(nodeId));
-                    message.success("Muse 已生成新图片并叠加到画布节点下方！");
-                } else {
-                    const museMsg = {
+                            spawnedNodes.push(newVidNode);
+                            workingNodes.push(newVidNode);
+                            spawnedConns.push({ id: nanoid(), fromNodeId: nodeId, toNodeId: newVidId });
+                            storedMediaByIdx.set(idx, { url: stored.url, kind: "video", canvasNodeId: newVidId });
+                        }
+                    } else if (m.kind === "image") {
+                        const stored = await uploadImage(m.dataUrl || m.url);
+                        await ensureImagePreview(stored.storageKey);
+                        const imgSize = fitNodeSize(stored.width || m.width || 340, stored.height || m.height || 340);
+                        if (currentTarget.type === CanvasNodeType.Image && !targetFilled) {
+                            const slotId = nanoid();
+                            patchedTarget = {
+                                ...currentTarget,
+                                width: imgSize.width,
+                                height: imgSize.height,
+                                position: {
+                                    x: currentTarget.position.x + currentTarget.width / 2 - imgSize.width / 2,
+                                    y: currentTarget.position.y + currentTarget.height / 2 - imgSize.height / 2,
+                                },
+                                metadata: {
+                                    ...currentTarget.metadata,
+                                    ...imageMetadata(stored),
+                                    prompt: currentTarget.metadata?.prompt || text,
+                                    images: [
+                                        {
+                                            id: slotId,
+                                            status: NODE_STATUS_SUCCESS,
+                                            content: stored.url,
+                                            storageKey: stored.storageKey,
+                                            bytes: stored.bytes,
+                                            mimeType: stored.mimeType,
+                                            naturalWidth: stored.width,
+                                            naturalHeight: stored.height,
+                                        },
+                                    ],
+                                    primaryImageId: slotId,
+                                    ...(resolvedThreadUrl ? { museThreadUrl: resolvedThreadUrl } : {}),
+                                    ...(resolvedAccountId ? { museAccountId: resolvedAccountId } : {}),
+                                    ...(result.replyText ? { museReplyText: result.replyText } : {}),
+                                },
+                            };
+                            targetFilled = true;
+                            workingNodes = workingNodes.map((n) => (n.id === nodeId ? patchedTarget! : n));
+                            storedMediaByIdx.set(idx, { url: stored.url, kind: "image", canvasNodeId: nodeId });
+                        } else {
+                            const blank = findBlankCanvasRect(workingNodes, imgSize.width, imgSize.height, preferredRightCenter);
+                            const newImgId = `image-muse-${Date.now()}-${idx}-${nanoid(4)}`;
+                            const slotId = nanoid();
+                            const newImgNode: CanvasNodeData = {
+                                id: newImgId,
+                                type: CanvasNodeType.Image,
+                                title: `Muse 对话生成图片 · ${text.slice(0, 18) || currentTarget.title}`,
+                                position: { x: blank.x, y: blank.y },
+                                width: imgSize.width,
+                                height: imgSize.height,
+                                metadata: {
+                                    ...imageMetadata(stored),
+                                    prompt: text,
+                                    images: [
+                                        {
+                                            id: slotId,
+                                            status: NODE_STATUS_SUCCESS,
+                                            content: stored.url,
+                                            storageKey: stored.storageKey,
+                                            bytes: stored.bytes,
+                                            mimeType: stored.mimeType,
+                                            naturalWidth: stored.width,
+                                            naturalHeight: stored.height,
+                                        },
+                                    ],
+                                    primaryImageId: slotId,
+                                    ...(resolvedThreadUrl ? { museThreadUrl: resolvedThreadUrl } : {}),
+                                    ...(resolvedAccountId ? { museAccountId: resolvedAccountId } : {}),
+                                    ...(result.replyText ? { museReplyText: result.replyText } : {}),
+                                },
+                            };
+                            spawnedNodes.push(newImgNode);
+                            workingNodes.push(newImgNode);
+                            spawnedConns.push({ id: nanoid(), fromNodeId: nodeId, toNodeId: newImgId });
+                            storedMediaByIdx.set(idx, { url: stored.url, kind: "image", canvasNodeId: newImgId });
+                        }
+                    } else if (m.kind === "audio") {
+                        const stored = await uploadMediaFile(m.blob || m.url, "audio");
+                        storedMediaByIdx.set(idx, { url: stored.url, kind: "audio" });
+                    }
+                }
+
+                // 按 Muse 真实气泡与附件顺序生成多条聊天消息，绝不合并截断成单条！
+                const nowIso = new Date().toISOString();
+                const appendedMessages: NonNullable<CanvasNodeData["metadata"]>["museChatHistory"] = [];
+                const lastTextStepIdx = (() => {
+                    for (let i = result.steps.length - 1; i >= 0; i -= 1) {
+                        if (result.steps[i].type === "text") return i;
+                    }
+                    return -1;
+                })();
+
+                result.steps.forEach((step, sIdx) => {
+                    if (step.type === "text") {
+                        appendedMessages.push({
+                            id: nanoid(),
+                            role: "muse",
+                            text: step.text,
+                            ...(sIdx === lastTextStepIdx && result.options?.length ? { options: result.options } : {}),
+                            createdAt: nowIso,
+                        });
+                    } else {
+                        const mediaEntry = storedMediaByIdx.get(step.mediaIndex);
+                        if (mediaEntry) {
+                            appendedMessages.push({
+                                id: nanoid(),
+                                role: "muse",
+                                text: "",
+                                mediaUrl: mediaEntry.url,
+                                mediaKind: mediaEntry.kind,
+                                targetCanvasNodeId: mediaEntry.canvasNodeId,
+                                createdAt: nowIso,
+                            });
+                        }
+                    }
+                });
+
+                if (appendedMessages.length === 0) {
+                    appendedMessages.push({
                         id: nanoid(),
-                        role: "muse" as const,
+                        role: "muse",
                         text: result.replyText || "Muse 已回复。",
                         ...(result.options?.length ? { options: result.options } : {}),
-                        createdAt: new Date().toISOString(),
+                        createdAt: nowIso,
+                    });
+                } else if (lastTextStepIdx === -1 && result.options?.length) {
+                    appendedMessages[appendedMessages.length - 1] = {
+                        ...appendedMessages[appendedMessages.length - 1],
+                        options: result.options,
                     };
-                    setNodes((prev) =>
-                        prev.map((item) =>
-                            item.id === nodeId
-                                ? {
-                                      ...item,
-                                      metadata: {
-                                          ...item.metadata,
-                                          museThreadUrl: result.threadUrl || threadUrl,
-                                          museAccountId: result.accountId || item.metadata?.museAccountId,
-                                          museReplyText: result.replyText || item.metadata?.museReplyText,
-                                          museChatHistory: [...(item.metadata?.museChatHistory || []), museMsg],
-                                      },
-                                  }
-                                : item,
-                        ),
+                }
+
+                const baseHistory = nodesRef.current.find((n) => n.id === nodeId)?.metadata?.museChatHistory || [];
+                const mergedHistory = [...baseHistory, ...appendedMessages];
+                const spawnedWithHistory = spawnedNodes.map((sn) => ({
+                    ...sn,
+                    metadata: { ...sn.metadata, museChatHistory: mergedHistory },
+                }));
+
+                setNodes((prev) => {
+                    const updated = prev.map((item) => {
+                        if (item.id === nodeId) {
+                            const baseItem = patchedTarget || item;
+                            return {
+                                ...baseItem,
+                                metadata: {
+                                    ...baseItem.metadata,
+                                    status: baseItem.metadata?.content ? NODE_STATUS_SUCCESS : baseItem.metadata?.status,
+                                    errorDetails: undefined,
+                                    ...(resolvedThreadUrl ? { museThreadUrl: resolvedThreadUrl } : {}),
+                                    ...(resolvedAccountId ? { museAccountId: resolvedAccountId } : {}),
+                                    ...(result.replyText ? { museReplyText: result.replyText } : {}),
+                                    museChatHistory: mergedHistory,
+                                },
+                            };
+                        }
+                        return item;
+                    });
+                    const nextAll = [...updated, ...spawnedWithHistory];
+                    nodesRef.current = nextAll;
+                    return nextAll;
+                });
+
+                if (spawnedConns.length > 0) {
+                    setConnections((prev) => [...prev, ...spawnedConns]);
+                }
+
+                const createdVisual = spawnedWithHistory[spawnedWithHistory.length - 1];
+                if (createdVisual) {
+                    panViewportToRect(
+                        {
+                            x: createdVisual.position.x,
+                            y: createdVisual.position.y,
+                            width: createdVisual.width,
+                            height: createdVisual.height,
+                        },
+                        false,
                     );
+                    const vCnt = result.mediaItems.filter((x) => x.kind === "video").length;
+                    const iCnt = result.mediaItems.filter((x) => x.kind === "image").length;
+                    const summary = [vCnt ? `${vCnt} 个视频` : "", iCnt ? `${iCnt} 张图片` : ""].filter(Boolean).join("、");
+                    if (summary) message.success(`Muse 对话生成的 ${summary} 已自动创建并显示到画布空白区！`);
+                } else if (patchedTarget) {
+                    message.success("Muse 对话生成的内容已自动填入当前画布节点！");
                 }
             } finally {
                 setMuseChatSending(false);
+                setMuseChatStage({});
+            }
+        },
+        [effectiveConfig, message, panViewportToRect],
+    );
+
+    const handleSyncMuseThread = useCallback(
+        async (nodeId: string) => {
+            const targetNode = nodesRef.current.find((n) => n.id === nodeId);
+            const threadUrl = targetNode?.metadata?.museThreadUrl;
+            if (!targetNode || !threadUrl) {
+                message.warning("当前对话尚未绑定 Muse 线程，发送第一条消息后即可建立");
+                return;
+            }
+            setMuseChatSyncing(true);
+            try {
+                const generationConfig = buildGenerationConfig(effectiveConfig, targetNode, "video");
+                const res = await sendMuseFollowup(generationConfig, {
+                    threadUrl,
+                    accountId: targetNode.metadata?.museAccountId,
+                    syncOnly: true,
+                });
+                const remoteHist = res.history || [];
+                if (!remoteHist.length) {
+                    message.info("原线程暂未读取到更多历史文本气泡");
+                    return;
+                }
+                const nowIso = new Date().toISOString();
+                setNodes((prev) =>
+                    prev.map((item) => {
+                        if (item.id !== nodeId) return item;
+                        // 保留本地已有的媒体气泡（视频/图片/音频预览），并用原线程完整多气泡记录刷新文本对话
+                        const existingMediaMsgs = (item.metadata?.museChatHistory || []).filter((m) => Boolean(m.mediaUrl));
+                        const syncedMsgs = remoteHist.map((h) => ({
+                            id: nanoid(),
+                            role: h.role,
+                            text: h.text,
+                            ...(h.options?.length ? { options: h.options } : {}),
+                            createdAt: nowIso,
+                        }));
+                        return {
+                            ...item,
+                            metadata: {
+                                ...item.metadata,
+                                museThreadUrl: res.threadUrl || threadUrl,
+                                ...(res.accountId ? { museAccountId: res.accountId } : {}),
+                                museChatHistory: [...syncedMsgs, ...existingMediaMsgs],
+                            },
+                        };
+                    }),
+                );
+                message.success(`已从原 Muse 线程同步完整 ${remoteHist.length} 条对话气泡`);
+            } catch (err) {
+                message.error(err instanceof Error ? err.message : "同步原线程记录失败");
+            } finally {
+                setMuseChatSyncing(false);
             }
         },
         [effectiveConfig, message],
     );
+
+    const handleResetMuseThread = useCallback(
+        (nodeId: string) => {
+            setNodes((prev) =>
+                prev.map((item) =>
+                    item.id === nodeId
+                        ? {
+                              ...item,
+                              metadata: {
+                                  ...item.metadata,
+                                  museThreadUrl: undefined,
+                                  museReplyText: undefined,
+                                  museChatHistory: [],
+                              },
+                          }
+                        : item,
+                ),
+            );
+            message.success("已切换为全新 Muse 对话，下一条消息将自动开启新线程");
+        },
+        [message],
+    );
+
+    const handleInspectMuseThread = useCallback(
+        async (nodeId: string) => {
+            const targetNode = nodesRef.current.find((n) => n.id === nodeId);
+            if (!targetNode) return;
+            const hide = message.loading("正在打开号池隔离 Muse 浏览器原窗口...", 0);
+            try {
+                await openMuseInspectWindow(effectiveConfig, {
+                    taskId: targetNode.metadata?.videoTaskId,
+                    accountId: targetNode.metadata?.museAccountId,
+                    threadUrl: targetNode.metadata?.museThreadUrl,
+                });
+                hide();
+                message.success("已打开 Muse 隔离窗口");
+            } catch (err) {
+                hide();
+                message.error(err instanceof Error ? err.message : "打开 Muse 窗口失败");
+            }
+        },
+        [effectiveConfig, message],
+    );
+
+    const handleOpenQuickMuseChat = useCallback(() => {
+        const selectedId = Array.from(selectedNodeIdsRef.current)[0];
+        if (selectedId) {
+            const selNode = nodesRef.current.find((n) => n.id === selectedId);
+            if (selNode && selNode.type !== CanvasNodeType.Group) {
+                setMuseChatNodeId(selNode.id);
+                return;
+            }
+        }
+        const recentChatNode = [...nodesRef.current]
+            .reverse()
+            .find((n) => Boolean(n.metadata?.museThreadUrl || n.metadata?.museChatHistory?.length));
+        if (recentChatNode) {
+            setMuseChatNodeId(recentChatNode.id);
+            return;
+        }
+        // 画布上尚未选中节点时，在空白区自动建一个对话锚点节点，生成的图片/视频会自动连线生长在它旁边
+        const spec = getNodeSpec(CanvasNodeType.Text);
+        const blank = findBlankCanvasRect(nodesRef.current, spec.width, spec.height, getCanvasCenter(), { padBottom: 140 });
+        const anchorNode = createCanvasNode(
+            CanvasNodeType.Text,
+            { x: blank.x + spec.width / 2, y: blank.y + spec.height / 2 },
+            { content: "Muse 实时对话工作区（在右侧对话小窗拿到的视频和图片会自动生成并连线到画布）", status: NODE_STATUS_SUCCESS },
+        );
+        anchorNode.title = "Muse 实时对话锚点";
+        nodesRef.current = [...nodesRef.current, anchorNode];
+        setNodes((prev) => [...prev, anchorNode]);
+        setSelectedNodeIds(new Set([anchorNode.id]));
+        panViewportToRect({ x: blank.x, y: blank.y, width: spec.width, height: spec.height }, false);
+        setMuseChatNodeId(anchorNode.id);
+    }, [getCanvasCenter, panViewportToRect]);
 
     const pollVideoNodeTask = useCallback(
         async (node: CanvasNodeData, silent = false) => {
@@ -646,7 +956,24 @@ function InfiniteCanvasPage() {
                 setRunningNodeId(node.id);
                 setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_LOADING, errorDetails: undefined } } : item)));
                 controller = startGenerationRequest(node.id, node.id, node.id);
-                const rawResult = await waitForVideoGenerationTask(generationConfig, { id: taskId, provider: node.metadata?.videoTaskProvider === "gemini" ? "gemini" : "openai", model: generationConfig.model }, { signal: controller.signal });
+                const rawResult = await waitForVideoGenerationTask(
+                    generationConfig,
+                    { id: taskId, provider: node.metadata?.videoTaskProvider === "gemini" ? "gemini" : "openai", model: generationConfig.model },
+                    {
+                        signal: controller.signal,
+                        onProgress: ({ progress, stageText }) => {
+                            setNodes((prev) =>
+                                prev.map((item) => {
+                                    if (item.id !== node.id) return item;
+                                    const nextProg = typeof progress === "number" ? progress : item.metadata?.progress;
+                                    const nextStage = stageText || item.metadata?.stageText;
+                                    if (nextProg === item.metadata?.progress && nextStage === item.metadata?.stageText) return item;
+                                    return { ...item, metadata: { ...item.metadata, progress: nextProg, stageText: nextStage } };
+                                }),
+                            );
+                        },
+                    },
+                );
                 const video = await storeGeneratedVideo(rawResult);
                 setNodes((prev) =>
                     prev.map((item) =>
@@ -956,48 +1283,137 @@ function InfiniteCanvasPage() {
         return screenToCanvas((rect?.left || 0) + (rect?.width || size.width) / 2, (rect?.top || 0) + (rect?.height || size.height) / 2);
     }, [screenToCanvas, size.height, size.width]);
 
+    const panViewportToRect = useCallback(
+        (rect: { x: number; y: number; width: number; height: number }, hasPanelBelow = true) => {
+            if (!size.width || !size.height) return;
+            const cur = viewportRef.current;
+            const panelReserveScreen = hasPanelBelow ? 240 : 64;
+            const screenLeft = rect.x * cur.k + cur.x;
+            const screenTop = rect.y * cur.k + cur.y;
+            const screenRight = (rect.x + rect.width) * cur.k + cur.x;
+            const screenBottom = (rect.y + rect.height) * cur.k + cur.y + panelReserveScreen;
+
+            if (
+                screenLeft >= 64 &&
+                screenTop >= 68 &&
+                screenRight <= size.width - 64 &&
+                screenBottom <= size.height - 84
+            ) {
+                return;
+            }
+
+            const fitK = Math.min(
+                cur.k,
+                (size.width * 0.82) / Math.max(1, rect.width),
+                Math.max(220, size.height - panelReserveScreen - 120) / Math.max(1, rect.height),
+            );
+            const nextK = Math.max(0.15, Math.min(1, fitK));
+            const centerX = rect.x + rect.width / 2;
+            const centerY = rect.y + rect.height / 2;
+            const usableCenterY = hasPanelBelow ? (size.height - panelReserveScreen) * 0.48 + 36 : size.height * 0.48;
+            const target = {
+                x: size.width / 2 - centerX * nextK,
+                y: usableCenterY - centerY * nextK,
+                k: nextK,
+            };
+
+            if (focusAnimRef.current) cancelAnimationFrame(focusAnimRef.current);
+            const start = { ...cur };
+            const duration = 380;
+            const easeOutCubic = (p: number) => 1 - Math.pow(1 - p, 3);
+            let startTime: number | null = null;
+            const step = (now: number) => {
+                if (startTime === null) startTime = now;
+                const progress = Math.min((now - startTime) / duration, 1);
+                const e = easeOutCubic(progress);
+                setViewport({
+                    x: start.x + (target.x - start.x) * e,
+                    y: start.y + (target.y - start.y) * e,
+                    k: start.k + (target.k - start.k) * e,
+                });
+                focusAnimRef.current = progress < 1 ? requestAnimationFrame(step) : null;
+            };
+            focusAnimRef.current = requestAnimationFrame(step);
+        },
+        [setViewport, size.height, size.width],
+    );
+
     const handleInsertDirectorText = useCallback(
         (text: string, title = "导演视频提示词") => {
             const center = getCanvasCenter();
-            const textNode = createCanvasNode(CanvasNodeType.Text, center, { content: text });
+            const textSpec = getNodeSpec(CanvasNodeType.Text);
+            const blank = findBlankCanvasRect(nodesRef.current, textSpec.width, textSpec.height, center, { padBottom: 140 });
+            const textNode = createCanvasNode(CanvasNodeType.Text, { x: blank.x + textSpec.width / 2, y: blank.y + textSpec.height / 2 }, { content: text });
             textNode.title = title;
+            nodesRef.current = [...nodesRef.current, textNode];
             setNodes((prev) => [...prev, textNode]);
             setSelectedNodeIds(new Set([textNode.id]));
+            panViewportToRect({ x: blank.x, y: blank.y, width: textSpec.width, height: textSpec.height }, false);
         },
-        [getCanvasCenter, setNodes, setSelectedNodeIds],
+        [getCanvasCenter, panViewportToRect, setNodes, setSelectedNodeIds],
     );
 
     const handleCreateDirectorFlow = useCallback(
         ({ prompt, firstFramePrompt, aspectRatio }: { prompt: string; firstFramePrompt?: string; aspectRatio: "16:9" | "9:16" }) => {
             const center = getCanvasCenter();
-            const textNode = createCanvasNode(CanvasNodeType.Text, { x: center.x - 240, y: center.y }, { content: prompt });
+            const textSpec = getNodeSpec(CanvasNodeType.Text);
+            const videoSpec = getNodeSpec(CanvasNodeType.Video);
+            const imgSpec = getNodeSpec(CanvasNodeType.Image);
+            const colGap = 100;
+            const rowGap = 80;
+            const topRowHeight = firstFramePrompt ? Math.max(textSpec.height, imgSpec.height) + rowGap : 0;
+            const bottomRowHeight = Math.max(textSpec.height, videoSpec.height);
+            const totalW = textSpec.width + colGap + Math.max(videoSpec.width, imgSpec.width);
+            const totalH = topRowHeight + bottomRowHeight;
+            const blank = findBlankCanvasRect(nodesRef.current, totalW, totalH, center);
+
+            const vidRowY = blank.y + topRowHeight;
+            const textNode = createCanvasNode(
+                CanvasNodeType.Text,
+                { x: blank.x + textSpec.width / 2, y: vidRowY + textSpec.height / 2 },
+                { content: prompt },
+            );
             textNode.title = "视频提示词";
-            const videoNode = createCanvasNode(CanvasNodeType.Video, { x: center.x + 200, y: center.y }, {
-                model: effectiveConfig.videoModel || effectiveConfig.model,
-                size: aspectRatio,
-                prompt,
-            });
+            const videoNode = createCanvasNode(
+                CanvasNodeType.Video,
+                { x: blank.x + textSpec.width + colGap + videoSpec.width / 2, y: vidRowY + videoSpec.height / 2 },
+                {
+                    model: effectiveConfig.videoModel || effectiveConfig.model,
+                    size: aspectRatio,
+                    prompt,
+                },
+            );
             const newNodes = [textNode, videoNode];
             const newConns = [{ id: `conn-${Date.now()}-tv`, fromNodeId: textNode.id, toNodeId: videoNode.id }];
             if (firstFramePrompt) {
-                const ffTextNode = createCanvasNode(CanvasNodeType.Text, { x: center.x - 240, y: center.y - 260 }, { content: firstFramePrompt });
+                const ffTextNode = createCanvasNode(
+                    CanvasNodeType.Text,
+                    { x: blank.x + textSpec.width / 2, y: blank.y + textSpec.height / 2 },
+                    { content: firstFramePrompt },
+                );
                 ffTextNode.title = "首帧提示词";
-                const ffImgNode = createCanvasNode(CanvasNodeType.Image, { x: center.x + 200, y: center.y - 260 }, {
-                    model: effectiveConfig.imageModel || effectiveConfig.model,
-                    size: aspectRatio,
-                    prompt: firstFramePrompt,
-                });
+                const ffImgNode = createCanvasNode(
+                    CanvasNodeType.Image,
+                    { x: blank.x + textSpec.width + colGap + imgSpec.width / 2, y: blank.y + imgSpec.height / 2 },
+                    {
+                        model: effectiveConfig.imageModel || effectiveConfig.model,
+                        size: aspectRatio,
+                        prompt: firstFramePrompt,
+                    },
+                );
                 newNodes.push(ffTextNode, ffImgNode);
                 newConns.push(
                     { id: `conn-${Date.now()}-ft`, fromNodeId: ffTextNode.id, toNodeId: ffImgNode.id },
                     { id: `conn-${Date.now()}-fv`, fromNodeId: ffImgNode.id, toNodeId: videoNode.id },
                 );
             }
+            nodesRef.current = [...nodesRef.current, ...newNodes];
             setNodes((prev) => [...prev, ...newNodes]);
             setConnections((prev) => [...prev, ...newConns]);
             setSelectedNodeIds(new Set([videoNode.id]));
+            panViewportToRect({ x: blank.x, y: blank.y, width: totalW, height: totalH }, true);
         },
-        [effectiveConfig.imageModel, effectiveConfig.model, effectiveConfig.videoModel, getCanvasCenter, setConnections, setNodes, setSelectedNodeIds],
+        [effectiveConfig.imageModel, effectiveConfig.model, effectiveConfig.videoModel, getCanvasCenter, panViewportToRect, setConnections, setNodes, setSelectedNodeIds],
     );
 
     const handleOpenDirectorFromText = useCallback((node: CanvasNodeData) => {
@@ -1378,7 +1794,13 @@ function InfiniteCanvasPage() {
     const previewDragRef = useRef<{ active: boolean; startX: number; startY: number; originX: number; originY: number }>({ active: false, startX: 0, startY: 0, originX: 0, originY: 0 });
     const previewVideoRef = useRef<HTMLVideoElement | null>(null);
     useEffect(() => {
-        if (!previewNodeId) previewVideoRef.current?.pause();
+        if (!previewNodeId) {
+            previewVideoRef.current?.pause();
+            return;
+        }
+        containerRef.current?.querySelectorAll<HTMLVideoElement>("video[data-canvas-video]").forEach((el) => {
+            if (!el.paused) el.pause();
+        });
     }, [previewNodeId]);
     useEffect(() => {
         if (!expandedBatchNodeIds.size) return;
@@ -1510,20 +1932,7 @@ function InfiniteCanvasPage() {
     });
     const createNode = useCallback(
         (type: CanvasNodeTypeId, position?: Position) => {
-            const targetPosition = position || getCanvasCenter();
-            const configMetadata =
-                type === CanvasNodeType.Config
-                    ? {
-                          model: effectiveConfig.imageModel || effectiveConfig.model,
-                          size: effectiveConfig.size,
-                          count: getGenerationCount(effectiveConfig.canvasImageCount || effectiveConfig.count),
-                      }
-                    : undefined;
-            const newNode = createCanvasNode(type, targetPosition, configMetadata);
-
-            setNodes((prev) => [...prev, newNode]);
-            setSelectedNodeIds(new Set([newNode.id]));
-            setSelectedConnectionId(null);
+            const spec = getNodeSpec(type);
             const definition = getNodeDefinition(type);
             // Display-only plugin nodes with hidePanel do not open a panel; custom Panels require autoOpenPanel on creation.
             // Plugin nodes declaring useBuiltinPanel open the built-in generation panel on creation, like image nodes.
@@ -1535,9 +1944,41 @@ function InfiniteCanvasPage() {
                   : definition?.useBuiltinPanel
                     ? true
                     : isBuiltinType(type) && type !== CanvasNodeType.Text && type !== CanvasNodeType.Audio && type !== CanvasNodeType.Group;
+
+            let targetPosition: Position;
+            let autoBlankRect: { x: number; y: number; width: number; height: number } | null = null;
+            if (position) {
+                targetPosition = position;
+            } else {
+                const blank = findBlankCanvasRect(
+                    nodesRef.current,
+                    spec.width,
+                    spec.height,
+                    getCanvasCenter(),
+                    wantsPanel ? undefined : { padBottom: 140 },
+                );
+                targetPosition = { x: blank.x + spec.width / 2, y: blank.y + spec.height / 2 };
+                autoBlankRect = { x: blank.x, y: blank.y, width: spec.width, height: spec.height };
+            }
+
+            const configMetadata =
+                type === CanvasNodeType.Config
+                    ? {
+                          model: effectiveConfig.imageModel || effectiveConfig.model,
+                          size: effectiveConfig.size,
+                          count: getGenerationCount(effectiveConfig.canvasImageCount || effectiveConfig.count),
+                      }
+                    : undefined;
+            const newNode = createCanvasNode(type, targetPosition, configMetadata);
+
+            nodesRef.current = [...nodesRef.current, newNode];
+            setNodes((prev) => [...prev, newNode]);
+            setSelectedNodeIds(new Set([newNode.id]));
+            setSelectedConnectionId(null);
             if (wantsPanel) setDialogNodeId(newNode.id);
+            if (autoBlankRect) panViewportToRect(autoBlankRect, wantsPanel);
         },
-        [effectiveConfig.canvasImageCount, effectiveConfig.count, effectiveConfig.imageModel, effectiveConfig.model, effectiveConfig.size, getCanvasCenter],
+        [effectiveConfig.canvasImageCount, effectiveConfig.count, effectiveConfig.imageModel, effectiveConfig.model, effectiveConfig.size, getCanvasCenter, panViewportToRect],
     );
 
     const deleteNodes = useCallback(
@@ -3989,7 +4430,38 @@ function InfiniteCanvasPage() {
                     videos: retryRefVideos,
                     audios: generationContext.referenceAudios,
                 });
-                const rawResult = await waitForVideoGenerationTask(generationConfig, task, { signal: controller.signal });
+                const rawResult = await waitForVideoGenerationTask(generationConfig, task, {
+                    signal: controller.signal,
+                    onProgress: ({ progress, stageText }) => {
+                        setNodes((prev) =>
+                            prev.map((item) => {
+                                if (item.id !== nodeId) return item;
+                                const nextVideos = (item.metadata?.videos || []).map((v) =>
+                                    v.id === newSlotId
+                                        ? {
+                                              ...v,
+                                              progress: typeof progress === "number" ? progress : v.progress,
+                                              stageText: stageText || v.stageText,
+                                          }
+                                        : v,
+                                );
+                                return {
+                                    ...item,
+                                    metadata: {
+                                        ...item.metadata,
+                                        ...(!item.metadata?.content
+                                            ? {
+                                                  progress: typeof progress === "number" ? progress : item.metadata?.progress,
+                                                  stageText: stageText || item.metadata?.stageText,
+                                              }
+                                            : {}),
+                                        videos: nextVideos,
+                                    },
+                                };
+                            }),
+                        );
+                    },
+                });
                 const video = await storeGeneratedVideo(rawResult);
                 setNodes((prev) =>
                     prev.map((item) => {
@@ -4396,53 +4868,72 @@ function InfiniteCanvasPage() {
             await ensureImagePreview(storedImage.storageKey);
             const meta = storedImage.width === 1 && storedImage.height === 1 ? await readImageMeta(storedImage.url) : storedImage;
             const config = fitNodeSize(meta.width, meta.height);
-            const center = options?.position || screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
+            const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
+            const resolvedPos = options?.position
+                ? options.position
+                : findBlankCanvasRect(nodesRef.current, config.width, config.height, center);
             const id = `image-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
             const node: CanvasNodeData = {
                 id,
                 type: CanvasNodeType.Image,
                 title: image.prompt.slice(0, 32) || "Generated Image",
-                position: options?.position ? options.position : { x: center.x - config.width / 2, y: center.y - config.height / 2 },
+                position: { x: resolvedPos.x, y: resolvedPos.y },
                 width: config.width,
                 height: config.height,
                 metadata: { ...imageMetadata({ ...storedImage, width: meta.width, height: meta.height }), prompt: image.prompt },
             };
 
+            nodesRef.current = [...nodesRef.current, node];
             setNodes((prev) => [...prev, node]);
             if (!options?.keepSelection) {
                 setSelectedNodeIds(new Set([id]));
                 setSelectedConnectionId(null);
                 setDialogNodeId(id);
+                if (!options?.position) {
+                    panViewportToRect({ x: resolvedPos.x, y: resolvedPos.y, width: config.width, height: config.height }, true);
+                }
             }
             return id;
         },
-        [screenToCanvas, size.height, size.width],
+        [panViewportToRect, screenToCanvas, size.height, size.width],
     );
 
     const insertAssistantText = useCallback(
         (text: string, title?: string, options?: { position?: { x: number; y: number }; keepSelection?: boolean }) => {
-            const center = options?.position || screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
+            const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
+            const textSpec = getNodeSpec(CanvasNodeType.Text);
+            const blank = options?.position
+                ? { x: options.position.x, y: options.position.y, moved: false }
+                : findBlankCanvasRect(nodesRef.current, textSpec.width, textSpec.height, center, { padBottom: 140 });
             const node = {
-                ...createCanvasNode(CanvasNodeType.Text, center, { content: text, status: NODE_STATUS_SUCCESS }),
-                ...(options?.position ? { position: options.position } : {}),
+                ...createCanvasNode(
+                    CanvasNodeType.Text,
+                    { x: blank.x + textSpec.width / 2, y: blank.y + textSpec.height / 2 },
+                    { content: text, status: NODE_STATUS_SUCCESS },
+                ),
+                position: { x: blank.x, y: blank.y },
                 title: title || text.slice(0, 32) || "Assistant Text",
             };
 
+            nodesRef.current = [...nodesRef.current, node];
             setNodes((prev) => [...prev, node]);
             if (!options?.keepSelection) {
                 setSelectedNodeIds(new Set([node.id]));
                 setSelectedConnectionId(null);
+                if (!options?.position) {
+                    panViewportToRect({ x: blank.x, y: blank.y, width: textSpec.width, height: textSpec.height }, false);
+                }
             }
             return node.id;
         },
-        [screenToCanvas, size.height, size.width],
+        [panViewportToRect, screenToCanvas, size.height, size.width],
     );
 
     insertAssistantImageRef.current = insertAssistantImage;
 
     const handleAssetInsert = useCallback(
-        async (payload: InsertAssetPayload, explicitTargetNodeId?: string) => {
-            const effectiveTargetId = explicitTargetNodeId ?? assetPickerTargetNodeId;
+        async (payload: InsertAssetPayload, explicitTargetNodeId?: string | null) => {
+            const effectiveTargetId = explicitTargetNodeId === null ? undefined : (explicitTargetNodeId ?? assetPickerTargetNodeId);
             const targetNode = effectiveTargetId ? nodesRef.current.find((n) => n.id === effectiveTargetId) : undefined;
             const insertPos = targetNode ? { x: targetNode.position.x - 360, y: targetNode.position.y } : undefined;
             const keepSelection = Boolean(targetNode);
@@ -4452,20 +4943,30 @@ function InfiniteCanvasPage() {
                 createdId = insertAssistantText(payload.content, payload.title, { position: insertPos, keepSelection });
             } else if (payload.kind === "video-prompt") {
                 const spec = nodeSizeFromRatio(payload.aspect || "16:9", NODE_DEFAULT_SIZE[CanvasNodeType.Video].width, NODE_DEFAULT_SIZE[CanvasNodeType.Video].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
+                const imgSpec = payload.needsRef
+                    ? nodeSizeFromRatio(payload.aspect || "16:9", NODE_DEFAULT_SIZE[CanvasNodeType.Image].width, NODE_DEFAULT_SIZE[CanvasNodeType.Image].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Image]
+                    : null;
+                const refGap = 100;
+                const blockWidth = imgSpec ? imgSpec.width + refGap + spec.width : spec.width;
+                const blockHeight = imgSpec ? Math.max(imgSpec.height, spec.height) : spec.height;
                 const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
-                const videoPos = insertPos || { x: center.x - spec.width / 2, y: center.y - spec.height / 2 };
+                const blank = insertPos
+                    ? { x: insertPos.x, y: insertPos.y, moved: false }
+                    : findBlankCanvasRect(nodesRef.current, blockWidth, blockHeight, center);
+                const videoPos = imgSpec
+                    ? { x: blank.x + imgSpec.width + refGap, y: blank.y }
+                    : { x: blank.x, y: blank.y };
                 const id = `video-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
                 const newNodes: CanvasNodeData[] = [];
                 const newConns: CanvasConnection[] = [];
                 let focusId = id;
-                if (payload.needsRef) {
-                    const imgSpec = nodeSizeFromRatio(payload.aspect || "16:9", NODE_DEFAULT_SIZE[CanvasNodeType.Image].width, NODE_DEFAULT_SIZE[CanvasNodeType.Image].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Image];
+                if (imgSpec) {
                     const refId = `image-${Date.now()}-ref-${Math.random().toString(36).slice(2, 6)}`;
                     newNodes.push({
                         id: refId,
                         type: CanvasNodeType.Image,
                         title: `参考图（请先生成或上传）：${payload.title}`,
-                        position: { x: videoPos.x - imgSpec.width - 100, y: videoPos.y },
+                        position: { x: blank.x, y: blank.y },
                         width: imgSpec.width,
                         height: imgSpec.height,
                         metadata: {
@@ -4498,30 +4999,43 @@ function InfiniteCanvasPage() {
                         videoMode: payload.needsRef ? "strict" : effectiveConfig.videoMode || "frames",
                     },
                 });
+                nodesRef.current = [...nodesRef.current, ...newNodes];
                 setNodes((prev) => [...prev, ...newNodes]);
                 if (newConns.length) setConnections((prev) => [...prev, ...newConns]);
                 if (!keepSelection) {
                     setSelectedNodeIds(new Set([focusId]));
                     setDialogNodeId(focusId);
+                    if (!insertPos) {
+                        panViewportToRect({ x: blank.x, y: blank.y, width: blockWidth, height: blockHeight }, true);
+                    }
                 }
                 createdId = focusId;
-                message.success(payload.needsRef ? `该模板需要参考图，已先创建前置参考图节点并连线（请先生成或上传参考图）` : `已新建视频节点：${payload.title}`);
+                message.success(payload.needsRef ? `该模板需要参考图，已在空白区创建前置参考图节点并连线（请先生成或上传参考图）` : `已在画布空白区新建视频节点：${payload.title}`);
             } else if (payload.kind === "video-chain") {
                 const spec = nodeSizeFromRatio(payload.aspect || "16:9", NODE_DEFAULT_SIZE[CanvasNodeType.Video].width, NODE_DEFAULT_SIZE[CanvasNodeType.Video].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
+                const imgSpec = payload.needsRef
+                    ? nodeSizeFromRatio(payload.aspect || "16:9", NODE_DEFAULT_SIZE[CanvasNodeType.Image].width, NODE_DEFAULT_SIZE[CanvasNodeType.Image].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Image]
+                    : null;
+                const refOffset = imgSpec ? imgSpec.width + 100 : 0;
+                const segStep = spec.width + 110;
+                const blockWidth = refOffset + payload.segments.length * spec.width + Math.max(0, payload.segments.length - 1) * 110;
+                const blockHeight = imgSpec ? Math.max(imgSpec.height, spec.height) : spec.height;
                 const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
-                const baseX = (insertPos?.x ?? center.x - spec.width / 2);
-                const baseY = (insertPos?.y ?? center.y - spec.height / 2);
+                const blank = insertPos
+                    ? { x: insertPos.x, y: insertPos.y, moved: false }
+                    : findBlankCanvasRect(nodesRef.current, blockWidth, blockHeight, center);
+                const baseX = blank.x + refOffset;
+                const baseY = blank.y;
                 const newNodes: CanvasNodeData[] = [];
                 const newConns: CanvasConnection[] = [];
                 let refId = "";
-                if (payload.needsRef) {
-                    const imgSpec = nodeSizeFromRatio(payload.aspect || "16:9", NODE_DEFAULT_SIZE[CanvasNodeType.Image].width, NODE_DEFAULT_SIZE[CanvasNodeType.Image].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Image];
+                if (imgSpec) {
                     refId = `image-${Date.now()}-ref-${Math.random().toString(36).slice(2, 6)}`;
                     newNodes.push({
                         id: refId,
                         type: CanvasNodeType.Image,
                         title: `参考图（请先生成或上传）：${payload.title}`,
-                        position: { x: baseX - imgSpec.width - 100, y: baseY },
+                        position: { x: blank.x, y: baseY },
                         width: imgSpec.width,
                         height: imgSpec.height,
                         metadata: {
@@ -4540,7 +5054,7 @@ function InfiniteCanvasPage() {
                         id,
                         type: CanvasNodeType.Video,
                         title: seg.title,
-                        position: { x: baseX + idx * (spec.width + 110), y: baseY },
+                        position: { x: baseX + idx * segStep, y: baseY },
                         width: spec.width,
                         height: spec.height,
                         metadata: {
@@ -4562,33 +5076,44 @@ function InfiniteCanvasPage() {
                     if (prevId) newConns.push({ id: nanoid(), fromNodeId: prevId, toNodeId: id });
                     prevId = id;
                 }
+                nodesRef.current = [...nodesRef.current, ...newNodes];
                 setNodes((prev) => [...prev, ...newNodes]);
                 if (newConns.length) setConnections((prev) => [...prev, ...newConns]);
                 const focusId = refId || newNodes[0]?.id;
                 if (focusId && !keepSelection) {
                     setSelectedNodeIds(new Set([focusId]));
                     setDialogNodeId(focusId);
+                    if (!insertPos) {
+                        panViewportToRect({ x: blank.x, y: blank.y, width: blockWidth, height: blockHeight }, true);
+                    }
                 }
                 createdId = focusId;
-                message.success(payload.needsRef ? `该模板需要参考图，已先创建参考图节点 + ${payload.segments.length} 段尾帧接力链（请先生成或上传参考图）` : `已自动拆分为 ${newNodes.length} 段尾帧接力视频链：${payload.title}`);
+                message.success(payload.needsRef ? `已在空白区创建参考图节点 + ${payload.segments.length} 段尾帧接力链（请先生成或上传参考图）` : `已在画布空白区拆分为 ${newNodes.length} 段尾帧接力视频链：${payload.title}`);
             } else if (payload.kind === "video") {
                 const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Video];
                 const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
                 const id = `video-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
                 const nextSize = fitNodeSize(payload.width || spec.width, payload.height || spec.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
-                setNodes((prev) => [
-                    ...prev,
-                    {
-                        id,
-                        type: CanvasNodeType.Video,
-                        title: payload.title,
-                        position: insertPos || { x: center.x - nextSize.width / 2, y: center.y - nextSize.height / 2 },
-                        width: nextSize.width,
-                        height: nextSize.height,
-                        metadata: { content: payload.url, storageKey: payload.storageKey, status: NODE_STATUS_SUCCESS, naturalWidth: payload.width, naturalHeight: payload.height },
-                    },
-                ]);
-                if (!keepSelection) setSelectedNodeIds(new Set([id]));
+                const blank = insertPos
+                    ? { x: insertPos.x, y: insertPos.y, moved: false }
+                    : findBlankCanvasRect(nodesRef.current, nextSize.width, nextSize.height, center, { padBottom: 160 });
+                const newVideoNode: CanvasNodeData = {
+                    id,
+                    type: CanvasNodeType.Video,
+                    title: payload.title,
+                    position: { x: blank.x, y: blank.y },
+                    width: nextSize.width,
+                    height: nextSize.height,
+                    metadata: { content: payload.url, storageKey: payload.storageKey, status: NODE_STATUS_SUCCESS, naturalWidth: payload.width, naturalHeight: payload.height },
+                };
+                nodesRef.current = [...nodesRef.current, newVideoNode];
+                setNodes((prev) => [...prev, newVideoNode]);
+                if (!keepSelection) {
+                    setSelectedNodeIds(new Set([id]));
+                    if (!insertPos) {
+                        panViewportToRect({ x: blank.x, y: blank.y, width: nextSize.width, height: nextSize.height }, false);
+                    }
+                }
                 createdId = id;
             } else {
                 createdId = await insertAssistantImage({ id: `asset-${Date.now()}`, prompt: payload.title, dataUrl: payload.dataUrl, storageKey: payload.storageKey }, { position: insertPos, keepSelection });
@@ -4602,7 +5127,7 @@ function InfiniteCanvasPage() {
             setAssetPickerTargetNodeId(null);
             setAssetPickerOpen(false);
         },
-        [assetPickerTargetNodeId, insertAssistantImage, insertAssistantText, message, screenToCanvas, size.height, size.width],
+        [assetPickerTargetNodeId, effectiveConfig, insertAssistantImage, insertAssistantText, message, panViewportToRect, screenToCanvas, size.height, size.width],
     );
 
     // Memoize every callback and render function passed to CanvasNode.
@@ -4734,7 +5259,7 @@ function InfiniteCanvasPage() {
 
     return (
         <main className="flex h-full min-h-0 overflow-hidden" style={{ background: theme.canvas.background, color: theme.node.text }}>
-            <CanvasSidePanel nodes={nodes} selectedNodeIds={selectedNodeIds} onFocusNode={focusNode} onPreviewNode={setPreviewNodeId} onHoverNode={setHoverPreviewNodeId} onInsertAsset={handleAssetInsert} />
+            <CanvasSidePanel nodes={nodes} selectedNodeIds={selectedNodeIds} onFocusNode={focusNode} onPreviewNode={setPreviewNodeId} onHoverNode={setHoverPreviewNodeId} onInsertAsset={(payload) => handleAssetInsert(payload, null)} />
             <section className="relative min-w-0 flex-1 overflow-hidden">
                 <CanvasTopBar
                     title={currentProject?.title || t("canvas.projectPage.untitledCanvas")}
@@ -4764,6 +5289,7 @@ function InfiniteCanvasPage() {
                         setDirectorOpen(true);
                     }}
                     onOpenPromptLibrary={() => setPromptLibraryOpen(true)}
+                    onOpenMuseChat={handleOpenQuickMuseChat}
                     onOpenEcommerceVideo={() => {
                         setEcommerceEditingNodeId(null);
                         setEcommerceModalOpen(true);
@@ -5171,6 +5697,10 @@ function InfiniteCanvasPage() {
                                         controlsList="nodownload"
                                         autoPlay
                                         playsInline
+                                        onLoadedMetadata={(e) => {
+                                            e.currentTarget.muted = false;
+                                            if (e.currentTarget.volume === 0) e.currentTarget.volume = 1;
+                                        }}
                                         style={{
                                             display: "block",
                                             maxWidth: "86vw",
@@ -5399,16 +5929,24 @@ function InfiniteCanvasPage() {
                 <MuseVideoPromptModal
                     open={promptLibraryOpen}
                     onClose={() => setPromptLibraryOpen(false)}
-                    onCreateVideoNode={(item) => void handleAssetInsert({ kind: "video-prompt", ...item })}
-                    onCreateVideoChain={(item) => void handleAssetInsert({ kind: "video-chain", ...item })}
-                    onInsertTextNode={(item) => void handleAssetInsert({ kind: "text", content: item.prompt, title: item.title })}
+                    onCreateVideoNode={(item) => void handleAssetInsert({ kind: "video-prompt", ...item }, null)}
+                    onCreateVideoChain={(item) => void handleAssetInsert({ kind: "video-chain", ...item }, null)}
+                    onInsertTextNode={(item) => void handleAssetInsert({ kind: "text", content: item.prompt, title: item.title }, null)}
                 />
                 <CanvasMuseChatModal
                     node={museChatNodeId ? nodes.find((n) => n.id === museChatNodeId) || null : null}
                     open={Boolean(museChatNodeId)}
                     sending={museChatSending}
+                    syncing={museChatSyncing}
+                    stageProgress={museChatStage}
                     onClose={() => setMuseChatNodeId(null)}
                     onSend={handleMuseFollowup}
+                    onSyncThread={handleSyncMuseThread}
+                    onResetThread={handleResetMuseThread}
+                    onInspectWindow={handleInspectMuseThread}
+                    onFocusCanvasNode={(targetId) => {
+                        focusNode(targetId);
+                    }}
                 />
                 <CanvasEcommerceVideoModal
                     open={ecommerceModalOpen}
@@ -5702,10 +6240,10 @@ function InfiniteCanvasPage() {
                                         ...(shot.videoUrl ? { content: shot.videoUrl, storageKey: shot.videoStorageKey } : {}),
                                         model: effectiveConfig.videoModel || "muse-video",
                                         size: projectState.aspectRatio,
-                                        seconds: String(Math.min(10, Math.max(3, shot.duration || 6))),
+                                        seconds: String(Math.min(60, Math.max(3, shot.duration || 6))),
                                         vquality: effectiveConfig.vquality || "720p",
                                         fps: effectiveConfig.videoFps || "30",
-                                        generateAudio: "off",
+                                        generateAudio: effectiveConfig.videoGenerateAudio || "true",
                                         watermark: effectiveConfig.videoWatermark || "off",
                                         videoMode: "frames_strict",
                                         continuityMode: desiredContinuity,
@@ -5728,7 +6266,7 @@ function InfiniteCanvasPage() {
                                                   metadata: {
                                                       ...n.metadata,
                                                       prompt: shot.visualPrompt,
-                                                      seconds: String(Math.min(10, Math.max(3, shot.duration || 6))),
+                                                      seconds: String(Math.min(60, Math.max(3, shot.duration || 6))),
                                                       continuityMode: desiredContinuity,
                                                       remark: vidRemark,
                                                       groupId: groupNodeId,
@@ -5868,13 +6406,14 @@ function InfiniteCanvasPage() {
                         }
                         const spec = nodeSizeFromRatio(aspectRatio, NODE_DEFAULT_SIZE[CanvasNodeType.Video].width, NODE_DEFAULT_SIZE[CanvasNodeType.Video].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
                         const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
+                        const blank = findBlankCanvasRect(nodesRef.current, spec.width, spec.height, center);
                         const newId = `video-ecom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
                         const slotId = nanoid();
                         const newNode: CanvasNodeData = {
                             id: newId,
                             type: CanvasNodeType.Video,
                             title,
-                            position: { x: center.x - spec.width / 2, y: center.y - spec.height / 2 },
+                            position: { x: blank.x, y: blank.y },
                             width: spec.width,
                             height: spec.height,
                             metadata: {
