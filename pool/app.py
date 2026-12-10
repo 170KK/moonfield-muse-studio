@@ -415,6 +415,7 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
         if res.get("cookies"):
             store.update_account(acc_id, cookies=res["cookies"],
                                  cookies_exp=res.get("cookies_exp"),
+                                 vm_id=res.get("vm_id") or acc.get("vm_id"),
                                  ok=True if res.get("ok") else acc.get("ok"),
                                  synced_at=int(now))
             store.touch_keepalive(acc_id, True, f"会话正常 (VM: {res.get('vm_state') or 'RUNNING'})")
@@ -2808,6 +2809,79 @@ def list_accounts(_=Depends(auth)):
     return {"accounts": accounts, "stats": store.stats(), "inspecting": _INSPECT_STATE.get("aid")}
 
 
+def _backfill_missing_account_vm_ids() -> None:
+    """为历史存量账号补齐 vm_id 唯一标识，确保旧账号重登时也能精准识别原地合并。"""
+    for ex in list(store.accounts):
+        if ex.get("vm_id") or not ex.get("cookies") or ex.get("ok") is False:
+            continue
+        try:
+            px = _account_proxy(ex)
+            info = engine.renew_session_http(
+                ex["cookies"],
+                ex.get("cookies_exp"),
+                wake_vm=False,
+                **({"proxy": px} if px else {}),
+            )
+            if info.get("vm_id"):
+                store.update_account(
+                    ex["id"],
+                    vm_id=info["vm_id"],
+                    cookies=info.get("cookies") or ex["cookies"],
+                    cookies_exp=info.get("cookies_exp") or ex.get("cookies_exp"),
+                )
+        except Exception:
+            pass
+
+
+def _probe_cookies_identity(cookies: dict, cookies_exp: dict | None = None, proxy: dict | None = None) -> dict:
+    """轻量调用 /api/session 校验新导入/登录 Cookie 并提取唯一 vm_id 与轮换后的正式 Cookie。"""
+    _backfill_missing_account_vm_ids()
+    eff_proxy = proxy
+    if not eff_proxy:
+        net = _load_net_settings()
+        gp = (net.get("global_proxy") or "").strip()
+        if gp:
+            eff_proxy = {"server": gp}
+    try:
+        info = engine.renew_session_http(
+            cookies,
+            cookies_exp,
+            wake_vm=False,
+            **({"proxy": eff_proxy} if eff_proxy else {}),
+        )
+        return {
+            "ok": bool(info.get("ok")),
+            "vm_id": info.get("vm_id") or "",
+            "replaced_vm_id": info.get("replaced_vm_id") or "",
+            "cookies": info.get("cookies") or cookies,
+            "cookies_exp": info.get("cookies_exp") or cookies_exp,
+        }
+    except Exception:
+        return {
+            "ok": False,
+            "vm_id": "",
+            "replaced_vm_id": "",
+            "cookies": cookies,
+            "cookies_exp": cookies_exp,
+        }
+
+
+def _fast_popup_chrome_flags(cache_subdir: str) -> list[str]:
+    """弹窗/查看浏览器加速参数：禁用 QUIC 代理超时回退、复用静态 JS 磁盘缓存（不共享 Cookie 目录）。"""
+    cache_dir = os.path.join(CFG.data_dir, cache_subdir)
+    os.makedirs(cache_dir, exist_ok=True)
+    return [
+        "--disable-quic",
+        f"--disk-cache-dir={cache_dir}",
+        "--disk-cache-size=536870912",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-sync",
+        "--disable-extensions",
+        "--no-pings",
+    ]
+
+
 def _open_inspect_window(aid: str, target_url: str | None = None):
     acc = store.get_account(aid)
     if not acc:
@@ -2830,10 +2904,15 @@ def _open_inspect_window(aid: str, target_url: str | None = None):
         "--window-size=1280,860",
         "--no-first-run",
         "--no-default-browser-check",
+        *_fast_popup_chrome_flags("cache-inspect"),
         "about:blank",
     ]
     if acc.get("proxy") and acc["proxy"].get("server"):
         args.insert(-1, f"--proxy-server={acc['proxy']['server']}")
+    else:
+        net = _load_net_settings()
+        if net.get("global_proxy"):
+            args.insert(-1, f"--proxy-server={net['global_proxy']}")
     proc = _spawn_desktop_chrome(args, debug_port=debug_port)
     _INSPECT_STATE.update({"proc": proc, "port": debug_port, "aid": aid, "profile": profile_dir, "ts": time.time()})
     nav_url = target_url if (target_url and target_url.startswith("https://muse.ai/")) else "https://muse.ai/"
@@ -2842,7 +2921,7 @@ def _open_inspect_window(aid: str, target_url: str | None = None):
         for _ in range(60):
             time.sleep(0.2)
             try:
-                tabs = _req.get(f"http://127.0.0.1:{debug_port}/json/list", timeout=1).json()
+                tabs = _req.get(f"http://127.0.0.1:{debug_port}/json/list", timeout=1, proxies={"http": None, "https": None}).json()
                 page_tab = next((t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")), None)
                 if not page_tab:
                     continue
@@ -2930,24 +3009,40 @@ def add_account(req: AccountRequest, _=Depends(auth)):
     proxy = req.proxy.configuration() if req.proxy else None
     added: list[dict] = []
     seen: list[dict] = []          # 本次导入的所有 cookie，用来检查核心项是否齐全
+    merged_count = 0
+
+    def _import_one(raw_ck: dict, lbl: str, ck_exp: dict | None = None):
+        nonlocal merged_count
+        probe = _probe_cookies_identity(raw_ck, ck_exp, proxy=proxy) if raw_ck.get("hatch_sess") else {}
+        final_ck = probe.get("cookies") or raw_ck
+        final_exp = probe.get("cookies_exp") if probe.get("cookies_exp") is not None else ck_exp
+        acc, is_merged = store.upsert_account(
+            final_ck,
+            label=lbl,
+            cookies_exp=final_exp,
+            vm_id=probe.get("vm_id") or None,
+            replaced_vm_id=probe.get("replaced_vm_id") or None,
+        )
+        if is_merged:
+            merged_count += 1
+        seen.append(final_ck)
+        added.append({
+            "id": acc["id"],
+            "label": acc["label"],
+            "merged": is_merged,
+            "cookie_count": len(final_ck),
+            "expires_at": acc.get("expires_at"),
+        })
 
     if req.batch:
         for label, cookies in parse_batch(req.batch):
-            acc = store.add_account(cookies, label)
-            seen.append(cookies)
-            added.append({"id": acc["id"], "label": acc["label"],
-                          "cookie_count": len(cookies),
-                          "expires_at": acc.get("expires_at")})
+            _import_one(cookies, label)
 
     cookies = dict(req.cookies)
     if req.cookie_header:
         cookies.update(parse_cookie_text(req.cookie_header))
     if cookies:
-        acc = store.add_account(cookies, req.label, cookies_exp=req.expires)
-        seen.append(cookies)
-        added.append({"id": acc["id"], "label": acc["label"],
-                      "cookie_count": len(cookies),
-                      "expires_at": acc.get("expires_at")})
+        _import_one(cookies, req.label, ck_exp=req.expires)
 
     if not added:
         raise HTTPException(400, "未解析到任何 cookie，请检查格式")
@@ -2960,6 +3055,7 @@ def add_account(req: AccountRequest, _=Depends(auth)):
     missing = [n for n in ESSENTIAL_COOKIES
                if not any(n in c for c in seen)]
     return {"added": added, "count": len(added),
+            "merged_count": merged_count,
             "essential_missing": missing,
             "warning": (f"缺少核心 cookie：{', '.join(missing)}，该账号可能无法生成"
                         if missing else "")}
@@ -3107,50 +3203,6 @@ async def test_account(aid: str, _=Depends(auth)):
     if not res["ok"]:
         return JSONResponse(res, status_code=200)
     return res
-
-
-@app.post("/admin/accounts/{aid}/test_video")
-async def test_account_video(aid: str, _=Depends(auth)):
-    """真实调用该账号生成一段短测试视频，检测是否具备生视频能力；失败则标记建议剔除。"""
-    acc = store.get_account(aid)
-    if not acc:
-        raise HTTPException(404, "账号不存在")
-    if not acc.get("cookies"):
-        raise HTTPException(400, "该账号没有 cookie")
-
-    def _probe_video():
-        with GEN_LOCK, _account_operation(aid) as cur_acc:
-            try:
-                engine.start()
-                res = engine.generate(
-                    cur_acc["cookies"],
-                    "Generate a 4-second 16:9 live-action video: a gentle breeze over calm green grass in soft daylight",
-                    expect="video",
-                    timeout=360,
-                    expires=cur_acc.get("cookies_exp"),
-                    account_id=aid,
-                )
-                if res and (res.get("data") or res.get("files") or int(res.get("size") or 0) > 0):
-                    store.update_account(aid, video_ok=True)
-                    store.mark(aid, True, "视频生成测试通过")
-                    return {"ok": True, "video_ok": True, "message": "该账号可正常生成视频"}
-                err_msg = "未返回有效视频结果"
-                store.update_account(aid, video_ok=False, note=f"无法生成视频（建议剔除）: {err_msg}")
-                return {"ok": False, "video_ok": False, "suggest_remove": True, "message": err_msg}
-            except Exception as exc:  # noqa: BLE001
-                err_msg = str(exc)[:180] or type(exc).__name__
-                is_transient = any(k in err_msg.lower() for k in ("超时", "timeout", "timed out", "network", "connection", "reset", "aborted"))
-                if is_transient:
-                    return {
-                        "ok": False,
-                        "video_ok": acc.get("video_ok"),
-                        "suggest_remove": False,
-                        "message": f"测试等待超时或网络波动（不代表不能生视频，可直接正常使用）：{err_msg}",
-                    }
-                store.update_account(aid, video_ok=False, note=f"无法生成视频（建议剔除）: {err_msg[:100]}")
-                return {"ok": False, "video_ok": False, "suggest_remove": True, "message": err_msg}
-
-    return await asyncio.to_thread(_probe_video)
 
 
 @app.post("/admin/accounts/{aid}/relogin")
@@ -3312,7 +3364,7 @@ def export_diagnostics(_=Depends(auth)):
         f"大陆 IP 策略: {net.get('cn_ip_policy', 'warn')} | 单账号并发: {net.get('per_account_concurrency', 1)}",
         f"账号总数: {len(accounts)} | 可用: {sum(1 for a in accounts if a.get('enabled', True) and a.get('ok') is not False)}",
         "账号列表(脱敏):",
-        *[f"  - {a.get('id')} ({a.get('label') or '-'}) | ok={a.get('ok')} | video_ok={a.get('video_ok')} | cookies={a.get('cookie_count')}" for a in accounts],
+        *[f"  - {a.get('id')} ({a.get('label') or '-'}) | ok={a.get('ok')} | cookies={a.get('cookie_count')}" for a in accounts],
         "最近失败任务:" if recent_fails else "最近失败任务: 无",
         *[f"  - {x}" for x in recent_fails],
     ]
@@ -3338,6 +3390,7 @@ def popup_login_start(payload: dict = Body(default={}), _=Depends(auth)):
         "--window-size=1120,820",
         "--no-first-run",
         "--no-default-browser-check",
+        *_fast_popup_chrome_flags("cache-popup-login"),
         "https://muse.ai/",
     ]
     net = _load_net_settings()
@@ -3364,51 +3417,63 @@ def popup_login_status(_=Depends(auth)):
     try:
         import requests as _req
         from cdp import CDP
-        tabs = _req.get(f"http://127.0.0.1:{port}/json/list", timeout=1).json()
+        tabs = _req.get(f"http://127.0.0.1:{port}/json/list", timeout=1, proxies={"http": None, "https": None}).json()
         page_tab = next((t for t in tabs if t.get("type") == "page" and "muse.ai" in (t.get("url") or "") and t.get("webSocketDebuggerUrl")), None) or next((t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")), None)
         if not page_tab:
             return {"status": "waiting"}
-        cdp = CDP(page_tab["webSocketDebuggerUrl"])
+        cdp = CDP(page_tab["webSocketDebuggerUrl"], timeout=6.0)
         res = cdp.send("Network.getAllCookies")
         raw_cookies = [c for c in ((res.get("result") or {}).get("cookies") or []) if "muse.ai" in (c.get("domain") or "")]
         cookies = {c["name"]: c["value"] for c in raw_cookies if c.get("name") and c.get("value") and c["name"] != "hatch_native_auth_temp"}
         exp = {c["name"]: int(c["expires"]) for c in raw_cookies if c.get("name") and c.get("expires") and float(c["expires"]) > 0}
-        # 必须等到正式登录完成（存在 hatch_sess 且存在 hatch_vml 或 hatch_gw，且页面已出现输入框）
-        has_real_session = bool(cookies.get("hatch_sess")) and bool(cookies.get("hatch_vml") or cookies.get("hatch_gw"))
+        has_temp_auth = any(c.get("name") == "hatch_native_auth_temp" and c.get("value") for c in raw_cookies)
+        # 只要拿到正式 hatch_sess（且已完成跳转拿到 hatch_vml/hatch_gw 或不再处于临时登录态），立即走轻量 /api/session 校验，无需干等 20MB 前端聊天框渲染
+        has_real_session = bool(cookies.get("hatch_sess")) and (bool(cookies.get("hatch_vml") or cookies.get("hatch_gw")) or not has_temp_auth)
         if not has_real_session:
             cdp.close()
             return {"status": "waiting"}
+        probe = _probe_cookies_identity(cookies, exp)
         logged_in_dom = False
-        try:
-            logged_in_dom = bool(cdp.js("""(() => {
-                const txt = document.body ? document.body.innerText : '';
-                if (/登录或创建账户|Log in or sign up/i.test(txt)) return false;
-                return Boolean(document.querySelector('textarea, [contenteditable="true"]'));
-            })()"""))
-        except Exception:
-            logged_in_dom = False
-        if not logged_in_dom:
-            cdp.close()
-            return {"status": "waiting"}
+        if not probe.get("ok"):
+            try:
+                logged_in_dom = bool(cdp.js("""(() => {
+                    const txt = document.body ? document.body.innerText : '';
+                    if (/登录或创建账户|Log in or sign up/i.test(txt)) return false;
+                    return Boolean(document.querySelector('textarea, [contenteditable="true"]'));
+                })()"""))
+            except Exception:
+                logged_in_dom = False
+            if not logged_in_dom:
+                cdp.close()
+                return {"status": "waiting"}
         label = _POPUP_LOGIN_STATE.get("label") or ""
-        nickname, email, workspace_id = "", "", ""
+        email, workspace_id = "", ""
         try:
             info = cdp.js("""(() => {
                 const text = document.body ? document.body.innerText : '';
                 const m = text.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/);
                 const ws = (location.pathname.match(/\\/workspace\\/([a-zA-Z0-9_-]+)/) || [])[1] || '';
                 return { email: m ? m[0] : '', ws };
-            })()""") or {}
+            })()""", timeout=2.0) or {}
             email = info.get("email") or ""
             workspace_id = info.get("ws") or ""
         except Exception:
             pass
         cdp.close()
-        acc = store.add_account(cookies, label or email.split("@")[0] or "", cookies_exp=exp or None)
-        if email or workspace_id:
-            store.update_account(acc["id"], email=email, workspace_id=workspace_id, nickname=label or email.split("@")[0])
+        final_cookies = probe.get("cookies") or cookies
+        final_exp = probe.get("cookies_exp") or exp or None
+        acc, is_merged = store.upsert_account(
+            final_cookies,
+            label=label,
+            cookies_exp=final_exp,
+            vm_id=probe.get("vm_id") or None,
+            replaced_vm_id=probe.get("replaced_vm_id") or None,
+            email=email or None,
+            workspace_id=workspace_id or None,
+            nickname=(label or (email.split("@")[0] if email else "")) or None,
+        )
         _close_popup_login()
-        return {"status": "done", "id": acc["id"], "label": acc.get("label")}
+        return {"status": "done", "id": acc["id"], "label": acc.get("label"), "merged": is_merged}
     except Exception:
         return {"status": "waiting"}
 

@@ -452,6 +452,78 @@ function InfiniteCanvasPage() {
         [],
     );
 
+    const screenToCanvas = useCallback((clientX: number, clientY: number) => {
+        const rect = containerRef.current?.getBoundingClientRect();
+        const currentViewport = viewportRef.current;
+        const localX = clientX - (rect?.left || 0);
+        const localY = clientY - (rect?.top || 0);
+
+        return {
+            x: (localX - currentViewport.x) / currentViewport.k,
+            y: (localY - currentViewport.y) / currentViewport.k,
+        };
+    }, []);
+
+    const getCanvasCenter = useCallback(() => {
+        const rect = containerRef.current?.getBoundingClientRect();
+        return screenToCanvas((rect?.left || 0) + (rect?.width || size.width) / 2, (rect?.top || 0) + (rect?.height || size.height) / 2);
+    }, [screenToCanvas, size.height, size.width]);
+
+    const panViewportToRect = useCallback(
+        (rect: { x: number; y: number; width: number; height: number }, hasPanelBelow = true) => {
+            if (!size.width || !size.height) return;
+            const cur = viewportRef.current;
+            const panelReserveScreen = hasPanelBelow ? 240 : 64;
+            const screenLeft = rect.x * cur.k + cur.x;
+            const screenTop = rect.y * cur.k + cur.y;
+            const screenRight = (rect.x + rect.width) * cur.k + cur.x;
+            const screenBottom = (rect.y + rect.height) * cur.k + cur.y + panelReserveScreen;
+
+            if (
+                screenLeft >= 64 &&
+                screenTop >= 68 &&
+                screenRight <= size.width - 64 &&
+                screenBottom <= size.height - 84
+            ) {
+                return;
+            }
+
+            const fitK = Math.min(
+                cur.k,
+                (size.width * 0.82) / Math.max(1, rect.width),
+                Math.max(220, size.height - panelReserveScreen - 120) / Math.max(1, rect.height),
+            );
+            const nextK = Math.max(0.15, Math.min(1, fitK));
+            const centerX = rect.x + rect.width / 2;
+            const centerY = rect.y + rect.height / 2;
+            const usableCenterY = hasPanelBelow ? (size.height - panelReserveScreen) * 0.48 + 36 : size.height * 0.48;
+            const target = {
+                x: size.width / 2 - centerX * nextK,
+                y: usableCenterY - centerY * nextK,
+                k: nextK,
+            };
+
+            if (focusAnimRef.current) cancelAnimationFrame(focusAnimRef.current);
+            const start = { ...cur };
+            const duration = 380;
+            const easeOutCubic = (p: number) => 1 - Math.pow(1 - p, 3);
+            let startTime: number | null = null;
+            const step = (now: number) => {
+                if (startTime === null) startTime = now;
+                const progress = Math.min((now - startTime) / duration, 1);
+                const e = easeOutCubic(progress);
+                setViewport({
+                    x: start.x + (target.x - start.x) * e,
+                    y: start.y + (target.y - start.y) * e,
+                    k: start.k + (target.k - start.k) * e,
+                });
+                focusAnimRef.current = progress < 1 ? requestAnimationFrame(step) : null;
+            };
+            focusAnimRef.current = requestAnimationFrame(step);
+        },
+        [setViewport, size.height, size.width],
+    );
+
     const handleMuseFollowup = useCallback(
         async (nodeId: string, text: string, chatImages?: string[]) => {
             const targetNode = nodesRef.current.find((n) => n.id === nodeId);
@@ -1265,78 +1337,6 @@ function InfiniteCanvasPage() {
         resizeObserver.observe(el);
         return () => resizeObserver.disconnect();
     }, [projectLoaded]);
-
-    const screenToCanvas = useCallback((clientX: number, clientY: number) => {
-        const rect = containerRef.current?.getBoundingClientRect();
-        const currentViewport = viewportRef.current;
-        const localX = clientX - (rect?.left || 0);
-        const localY = clientY - (rect?.top || 0);
-
-        return {
-            x: (localX - currentViewport.x) / currentViewport.k,
-            y: (localY - currentViewport.y) / currentViewport.k,
-        };
-    }, []);
-
-    const getCanvasCenter = useCallback(() => {
-        const rect = containerRef.current?.getBoundingClientRect();
-        return screenToCanvas((rect?.left || 0) + (rect?.width || size.width) / 2, (rect?.top || 0) + (rect?.height || size.height) / 2);
-    }, [screenToCanvas, size.height, size.width]);
-
-    const panViewportToRect = useCallback(
-        (rect: { x: number; y: number; width: number; height: number }, hasPanelBelow = true) => {
-            if (!size.width || !size.height) return;
-            const cur = viewportRef.current;
-            const panelReserveScreen = hasPanelBelow ? 240 : 64;
-            const screenLeft = rect.x * cur.k + cur.x;
-            const screenTop = rect.y * cur.k + cur.y;
-            const screenRight = (rect.x + rect.width) * cur.k + cur.x;
-            const screenBottom = (rect.y + rect.height) * cur.k + cur.y + panelReserveScreen;
-
-            if (
-                screenLeft >= 64 &&
-                screenTop >= 68 &&
-                screenRight <= size.width - 64 &&
-                screenBottom <= size.height - 84
-            ) {
-                return;
-            }
-
-            const fitK = Math.min(
-                cur.k,
-                (size.width * 0.82) / Math.max(1, rect.width),
-                Math.max(220, size.height - panelReserveScreen - 120) / Math.max(1, rect.height),
-            );
-            const nextK = Math.max(0.15, Math.min(1, fitK));
-            const centerX = rect.x + rect.width / 2;
-            const centerY = rect.y + rect.height / 2;
-            const usableCenterY = hasPanelBelow ? (size.height - panelReserveScreen) * 0.48 + 36 : size.height * 0.48;
-            const target = {
-                x: size.width / 2 - centerX * nextK,
-                y: usableCenterY - centerY * nextK,
-                k: nextK,
-            };
-
-            if (focusAnimRef.current) cancelAnimationFrame(focusAnimRef.current);
-            const start = { ...cur };
-            const duration = 380;
-            const easeOutCubic = (p: number) => 1 - Math.pow(1 - p, 3);
-            let startTime: number | null = null;
-            const step = (now: number) => {
-                if (startTime === null) startTime = now;
-                const progress = Math.min((now - startTime) / duration, 1);
-                const e = easeOutCubic(progress);
-                setViewport({
-                    x: start.x + (target.x - start.x) * e,
-                    y: start.y + (target.y - start.y) * e,
-                    k: start.k + (target.k - start.k) * e,
-                });
-                focusAnimRef.current = progress < 1 ? requestAnimationFrame(step) : null;
-            };
-            focusAnimRef.current = requestAnimationFrame(step);
-        },
-        [setViewport, size.height, size.width],
-    );
 
     const handleInsertDirectorText = useCallback(
         (text: string, title = "导演视频提示词") => {

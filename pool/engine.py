@@ -410,6 +410,7 @@ class MuseEngine:
             args = [
                 self.cfg.chromium,
                 "--headless=new", "--no-sandbox", "--disable-gpu",
+                "--disable-quic",
                 "--disable-dev-shm-usage", "--disable-background-networking",
                 "--no-first-run", "--no-default-browser-check",
                 "--autoplay-policy=no-user-gesture-required",
@@ -692,6 +693,7 @@ class MuseEngine:
                 "ok": sj.get("status") == "assigned",
                 "status": sj.get("status"),
                 "vm_id": vm_id,
+                "replaced_vm_id": sj.get("replaced_vm_id"),
                 "vm_state": vm_state,
                 "wake_ok": wake_ok,
                 "wake_requested": wake_requested,

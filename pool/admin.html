@@ -1942,8 +1942,8 @@ async function loadPool(){
             <div class="acc-sub mono">ID: ${esc(a.id)} · ${esc(a.proxy?.server || '默认网络')} ${proxyStatus(a)}</div>
           </div>
           <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
-            <div>${_testingVideoIds.has(a.id) ? '<span class="badge warn">⏳ 检测中…</span>' : badge}${miss}</div>
-            <div><span class="badge ok" style="font-size:10px">浏览器池 ✓</span>${_testingVideoIds.has(a.id) ? ' <span class="badge warn" style="font-size:10px">⏳ 检测视频中…</span>' : a.video_ok === false ? ' <span class="badge bad" style="font-size:10px">⚠️ 不可生视频·建议剔除</span>' : a.video_ok === true ? ' <span class="badge ok" style="font-size:10px">✓ 可生视频</span>' : ''}</div>
+            <div>${badge}${miss}</div>
+            <div><span class="badge ok" style="font-size:10px">浏览器池 ✓</span></div>
           </div>
         </div>
         <div class="acc-stats">
@@ -1973,7 +1973,6 @@ async function loadPool(){
         <div class="acc-note">备注：${esc(a.note || '会话有效 · 自动保活')}</div>
         <div class="acts" style="margin-top:2px">
           <button class="ghost mini" onclick="testAcc('${a.id}')">测试</button>
-          <button class="ghost mini" onclick="testVideoAcc('${a.id}', '${esc(a.label)}', this)" title="实测该账号是否能生成视频，不能生成将提醒剔除">测视频</button>
           <button class="ghost mini" onclick="keepaliveOne('${a.id}')" title="静默刷新会话令牌与有效期">保活</button>
           <button class="ghost mini" onclick="queryQuota('${a.id}', this)">查额度</button>
           <button class="ghost mini" onclick="inspectAcc('${a.id}')">打开查看</button>
@@ -2087,9 +2086,12 @@ async function startPopupLogin(){
           $('btnPopupCancel').style.display = 'none';
           $('popupLoginStatus').textContent = '';
           $('popupLoginLabel').value = '';
-          toast(`✅ 已自动捕获并添加账号：${st.label || st.id}，开始自动检测生视频能力…`, 'ok');
+          if (st.merged) {
+            toast(`🔄 检测到已有相同账号「${st.label || st.id}」，已自动原地刷新 Cookie 并恢复可用（未重复新建）`, 'ok');
+          } else {
+            toast(`✅ 已自动捕获并新增账号：${st.label || st.id}`, 'ok');
+          }
           await loadPool();
-          if (st.id) testVideoAcc(st.id, st.label || st.id, null);
         } else if (st.status === 'closed' || st.status === 'idle') {
           clearInterval(_popupTimer); _popupTimer = null;
           $('btnPopupLogin').disabled = false;
@@ -2133,38 +2135,6 @@ async function closeInspectWin(){
   }catch(e){ toast('关闭失败：' + e.message, 'bad'); }
 }
 
-const _testingVideoIds = new Set();
-async function testVideoAcc(id, label, btn){
-  const orig = btn ? btn.textContent : '测视频';
-  _testingVideoIds.add(id);
-  if (btn) { btn.disabled = true; btn.textContent = '检测中…'; }
-  loadPool();
-  toast(`正在检测账号「${label || id}」的生视频能力（约需 30-90 秒）…`);
-  try{
-    const r = await api(`/admin/accounts/${id}/test_video`, {method:'POST'});
-    _testingVideoIds.delete(id);
-    if (r.ok) {
-      toast(`✅ 账号「${label || id}」生视频测试通过，已标记为可用！`, 'ok');
-      loadPool();
-    } else {
-      loadPool();
-      if (confirm(`⚠️ 账号「${label || id}」无法生成视频！\n\n原因：${r.message || '生成失败'}\n\n是否立即将该账号从号池中剔除（删除）？`)) {
-        await api(`/admin/accounts/${id}`, {method:'DELETE'});
-        toast(`已将不可生视频账号「${label || id}」剔除`, 'ok');
-        loadPool();
-      } else {
-        toast(`已标记账号「${label || id}」不可生视频，建议手动剔除或禁用`, 'warn');
-      }
-    }
-  }catch(e){
-    _testingVideoIds.delete(id);
-    loadPool();
-    toast('测视频失败：' + e.message, 'bad');
-  }finally{
-    if (btn) { btn.disabled = false; btn.textContent = orig; }
-  }
-}
-
 async function addAccount(fromManual){
   const labelEl = $(fromManual ? 'mLabel' : 'newLabel');
   const ckEl    = $(fromManual ? 'mCookie' : 'newCookie');
@@ -2176,12 +2146,10 @@ async function addAccount(fromManual){
   try{
     const r = await api('/admin/accounts', {method:'POST', body: JSON.stringify(body)});
     if (r.warning) toast(r.warning, 'warn');
-    else toast(`成功导入 ${r.count} 个账号，开始自动检测生视频能力…`, 'ok');
+    else if (r.merged_count > 0) toast(`🔄 已导入 ${r.count} 个账号（其中 ${r.merged_count} 个已存在，已自动原地刷新 Cookie）`, 'ok');
+    else toast(`✅ 成功新增 ${r.count} 个账号`, 'ok');
     ckEl.value = ''; labelEl.value = '';
     await loadPool();
-    for (const acc of (r.added || [])) {
-      await testVideoAcc(acc.id, acc.label || acc.id, null);
-    }
   }catch(e){ toast('导入失败：' + e.message, 'bad'); }
 }
 

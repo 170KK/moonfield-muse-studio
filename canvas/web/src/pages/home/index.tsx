@@ -180,8 +180,8 @@ export default function IndexPage() {
                                 </h2>
                                 <p className="mt-1.5 text-xs leading-5 text-stone-500 sm:text-sm dark:text-stone-400">
                                     {isEn
-                                        ? "One-click popup login, auto video capability probe, and true N×5 isolated-tab concurrency."
-                                        : "弹窗免复制登录抓号、自动测通生视频能力，支持单号 1–5 并发（多号叠加最高 25 路并行）。"}
+                                        ? "One-click popup login, automatic session keepalive, and true N×5 isolated-tab concurrency."
+                                        : "弹窗免复制登录抓号、后台静默续期保活，支持单号 1–5 并发（多号叠加最高 25 路并行）。"}
                                 </p>
                             </div>
                             <span className="flex size-9 shrink-0 items-center justify-center rounded-full border border-stone-200/80 bg-stone-100/80 text-stone-600 transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:border-emerald-500/40 group-hover:bg-emerald-500 group-hover:text-white dark:border-white/10 dark:bg-white/5 dark:text-stone-300">
@@ -194,9 +194,9 @@ export default function IndexPage() {
                             <div className="rounded-xl border border-stone-200/70 bg-stone-50/90 px-3 py-2.5 dark:border-white/[0.06] dark:bg-[#08090e]/90">
                                 <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
                                     <CheckCircle2 className="size-3.5" />
-                                    <span>{isEn ? "Auto Probe" : "自动测视频"}</span>
+                                    <span>{isEn ? "Popup Login" : "弹窗抓号"}</span>
                                 </div>
-                                <div className="mt-0.5 text-[11px] text-stone-400">{isEn ? "Popup login" : "入池即验可用性"}</div>
+                                <div className="mt-0.5 text-[11px] text-stone-400">{isEn ? "Zero-copy auth" : "登录即自动入池"}</div>
                             </div>
                             <div className="rounded-xl border border-stone-200/70 bg-stone-50/90 px-3 py-2.5 dark:border-white/[0.06] dark:bg-[#08090e]/90">
                                 <div className="flex items-center gap-1.5 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">

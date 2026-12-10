@@ -70,4 +70,4 @@ class CDP:
 
 
 def http_json(url: str, timeout: float = 5.0):
-    return requests.get(url, timeout=timeout).json()
+    return requests.get(url, timeout=timeout, proxies={"http": None, "https": None}).json()

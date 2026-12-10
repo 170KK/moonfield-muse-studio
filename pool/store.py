@@ -109,20 +109,111 @@ class Store:
     # ---------- 账号 ----------
     def add_account(self, cookies: dict, label: str = "",
                     cookies_exp: dict | None = None) -> dict:
+        acc, _ = self.upsert_account(cookies, label=label, cookies_exp=cookies_exp)
+        return acc
+
+    def upsert_account(
+        self,
+        cookies: dict,
+        label: str = "",
+        cookies_exp: dict | None = None,
+        vm_id: str | None = None,
+        replaced_vm_id: str | None = None,
+        email: str | None = None,
+        workspace_id: str | None = None,
+        nickname: str | None = None,
+    ) -> tuple[dict, bool]:
+        """新增或原地合并已有相同账号（按 vm_id / replaced_vm_id / email / workspace_id / 同名离线号匹配）。
+        返回 (account_dict, is_merged)。"""
         with _LOCK:
-            aid = uuid.uuid4().hex[:12]
-            exp = {k: int(v) for k, v in (cookies_exp or {}).items()
-                   if _is_pos(v)}
+            exp = {k: int(v) for k, v in (cookies_exp or {}).items() if _is_pos(v)}
             now = int(time.time())
-            acc = {"id": aid, "label": label or aid, "cookies": cookies,
-                   "cookies_exp": exp, "expires_at": account_expiry(exp, now),
-                   "expiry_anchor": None,
-                   "enabled": True, "created_at": now,
-                   "last_used": None, "last_keepalive": None, "use_count": 0,
-                   "ok": None, "note": "", "synced_at": None}
+            norm_vm = (vm_id or "").strip()
+            norm_rep_vm = (replaced_vm_id or "").strip()
+            norm_email = (email or "").strip().lower()
+            norm_ws = (workspace_id or "").strip()
+            norm_label = (label or "").strip()
+            new_sess = (cookies or {}).get("hatch_sess") or ""
+
+            matched: dict | None = None
+            for a in self.accounts:
+                ex_vm = (a.get("vm_id") or "").strip()
+                if norm_vm and ex_vm and (ex_vm == norm_vm or (norm_rep_vm and ex_vm == norm_rep_vm)):
+                    matched = a
+                    break
+            if matched is None and norm_email:
+                for a in self.accounts:
+                    if (a.get("email") or "").strip().lower() == norm_email:
+                        matched = a
+                        break
+            if matched is None and norm_ws:
+                for a in self.accounts:
+                    if (a.get("workspace_id") or "").strip() == norm_ws:
+                        matched = a
+                        break
+            if matched is None and new_sess:
+                for a in self.accounts:
+                    if ((a.get("cookies") or {}).get("hatch_sess") or "") == new_sess:
+                        matched = a
+                        break
+            if matched is None and norm_label:
+                for a in self.accounts:
+                    if not a.get("vm_id") and not a.get("email") and a.get("ok") is False:
+                        ex_lbl = (a.get("label") or "").strip()
+                        if ex_lbl and ex_lbl != a["id"] and ex_lbl == norm_label:
+                            matched = a
+                            break
+
+            if matched is not None:
+                matched["cookies"] = cookies
+                matched["cookies_exp"] = exp
+                matched["expiry_anchor"] = None if _is_pos(exp.get("hatch_vml")) else now
+                matched["expires_at"] = account_expiry(exp, now)
+                matched["enabled"] = True
+                matched["ok"] = True if norm_vm else None
+                matched["synced_at"] = now
+                matched["checked_at"] = now
+                matched["note"] = "重复登录已自动原地刷新 Cookie"
+                if norm_vm:
+                    matched["vm_id"] = norm_vm
+                if email:
+                    matched["email"] = email.strip()
+                if workspace_id:
+                    matched["workspace_id"] = norm_ws
+                if nickname:
+                    matched["nickname"] = nickname.strip()
+                if norm_label:
+                    matched["label"] = norm_label
+                elif matched.get("label") == matched["id"] and (nickname or email):
+                    matched["label"] = (nickname or email.split("@")[0]).strip() or matched["label"]
+                _write(self.cfg.accounts_file, self.accounts)
+                return matched, True
+
+            aid = uuid.uuid4().hex[:12]
+            auto_label = norm_label or (nickname or "").strip() or (email.split("@")[0].strip() if email and "@" in email else "") or aid
+            acc = {
+                "id": aid,
+                "label": auto_label,
+                "cookies": cookies,
+                "cookies_exp": exp,
+                "expires_at": account_expiry(exp, now),
+                "expiry_anchor": None if _is_pos(exp.get("hatch_vml")) else now,
+                "enabled": True,
+                "created_at": now,
+                "last_used": None,
+                "last_keepalive": now if norm_vm else None,
+                "use_count": 0,
+                "ok": True if norm_vm else None,
+                "note": "会话有效 · 自动保活" if norm_vm else "",
+                "synced_at": now if norm_vm else None,
+                **({"vm_id": norm_vm} if norm_vm else {}),
+                **({"email": email.strip()} if email else {}),
+                **({"workspace_id": norm_ws} if norm_ws else {}),
+                **({"nickname": nickname.strip()} if nickname else {}),
+            }
             self.accounts.append(acc)
             _write(self.cfg.accounts_file, self.accounts)
-            return acc
+            return acc, False
 
     @staticmethod
     def public_account(account: dict) -> dict:
