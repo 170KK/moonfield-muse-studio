@@ -1,11 +1,23 @@
 ﻿$ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
+trap {
+    Write-Host ""
+    Write-Host "Muse Studio 未能启动" -ForegroundColor Red
+    Write-Host $_.Exception.Message -ForegroundColor Yellow
+    exit 1
+}
 $dataDir = Join-Path $root "data"
 $logDir = Join-Path $dataDir "logs"
 $profileDir = Join-Path $dataDir "browser-profiles"
 New-Item -ItemType Directory -Force -Path $logDir, (Join-Path $dataDir "agent"), $profileDir | Out-Null
 
 $pidFile = Join-Path $dataDir "pids.json"
+try {
+    $launchLock = [IO.File]::Open((Join-Path $dataDir "starting.lock"), "OpenOrCreate", "ReadWrite", "None")
+} catch [IO.IOException] {
+    Write-Host "Muse Studio 正在启动，请等待原窗口完成。"
+    exit 0
+}
 
 function Resolve-BrowserPath {
     $candidates = @(
@@ -33,81 +45,13 @@ function Resolve-BrowserPath {
     return ""
 }
 
-function Find-Python {
-    # Windows PowerShell 5.1 会把重定向的 stderr 当成异常。
-    $ErrorActionPreference = "Continue"
-    $candidates = @($env:MUSE_PYTHON)
-    $candidates += (Get-Command python.exe, python3.exe -All -ErrorAction SilentlyContinue).Source
-    $candidates += @(
-        "$env:LocalAppData\Programs\Python\Python311\python.exe",
-        "$env:USERPROFILE\miniconda3\python.exe",
-        "$env:USERPROFILE\anaconda3\python.exe",
-        "$env:ProgramData\miniconda3\python.exe",
-        "$env:ProgramData\anaconda3\python.exe"
-    )
-    foreach ($p in $candidates) {
-        if (-not $p -or $p -match "WindowsApps\\python" -or -not (Test-Path -LiteralPath $p)) { continue }
-        & $p -c "import sys, venv, ensurepip; sys.exit(sys.version_info < (3, 10))" 2>$null
-        if ($LASTEXITCODE -eq 0) { return $p }
-    }
-}
-
-function Ensure-PythonVenv {
-    $venvPython = Join-Path $root ".venv\Scripts\python.exe"
-    if (Test-Path $venvPython) { return $venvPython }
-
-    $sysPython = Find-Python
-    if (-not $sysPython) {
-        $winget = Get-Command winget -ErrorAction SilentlyContinue
-        if ($winget) {
-            Write-Host "[1/4] 未检测到 Python，正在通过 winget 自动安装 Python 3.11..."
-            & winget install -e --id Python.Python.3.11 --silent --accept-package-agreements --accept-source-agreements | Out-Host
-            $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
-            $sysPython = Find-Python
-        }
-    }
-    if (-not $sysPython) {
-        throw "未找到 Python 3.10+，请先安装 Python (https://www.python.org/downloads/) 并勾选 Add to PATH 后重试。"
-    }
-
-    Write-Host "[1/4] 首次启动：正在创建 Python 虚拟环境..."
-    & $sysPython -m venv (Join-Path $root ".venv") | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "创建 Python 虚拟环境失败，请检查 Python 安装。" }
-    return $venvPython
-}
-
-function Ensure-PoolDependencies {
-    $requirements = Join-Path $root "pool\requirements.txt"
-    # 先离线检查，已有虚拟环境也可能只安装了一部分依赖。
-    $ErrorActionPreference = "Continue"
-    & $pythonExe -m pip install --disable-pip-version-check --no-index --dry-run -q -r $requirements 2>$null
-    $ErrorActionPreference = "Stop"
-    if ($LASTEXITCODE -eq 0) { return }
-    Write-Host "[1/4] 正在补齐号池依赖..."
-    & $pythonExe -m pip install --disable-pip-version-check -r $requirements
-    if ($LASTEXITCODE -ne 0) { throw "号池依赖安装失败，请检查上方 pip 错误后重新启动。" }
-}
-
-function Ensure-NodeExe {
-    $found = Get-Command node -ErrorAction SilentlyContinue
-    if ($found) { return $found.Source }
-    $winget = Get-Command winget -ErrorAction SilentlyContinue
-    if ($winget) {
-        Write-Host "[2/4] 未检测到 Node.js，正在通过 winget 自动安装 Node.js LTS..."
-        & winget install -e --id OpenJS.NodeJS.LTS --silent --accept-package-agreements --accept-source-agreements | Out-Host
-        $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
-        $found = Get-Command node -ErrorAction SilentlyContinue
-        if ($found) { return $found.Source }
-    }
-    throw "未找到 Node.js，请先安装 Node.js LTS (https://nodejs.org/) 后重试。"
-}
-
 function Ensure-PoolEnv {
     $poolEnvPath = Join-Path $root "pool\.env"
-    if (Test-Path $poolEnvPath) {
-        $raw = Get-Content $poolEnvPath -Raw -Encoding UTF8
+    if (Test-Path -LiteralPath $poolEnvPath) {
+        $raw = Get-Content -LiteralPath $poolEnvPath -Raw -Encoding UTF8
         $m = [regex]::Match($raw, '(?m)^\s*MUSE2API_KEY\s*=\s*(.+?)\s*$')
         if ($m.Success) { return $m.Groups[1].Value.Trim("'`"") }
+        throw "已有 pool\.env 缺少 MUSE2API_KEY，请检查配置。为保留原设置，未覆盖文件。"
     }
     $bytes = New-Object byte[] 16
     [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
@@ -129,60 +73,39 @@ function Ensure-PoolEnv {
         "MUSE2API_REF_IMAGE_LOCAL_FILES=0",
         "MUSE2API_REF_IMAGE_PRIVATE_FETCH=0"
     )
-    Set-Content -Path $poolEnvPath -Value ($lines -join "`n") -Encoding UTF8
+    [IO.File]::WriteAllText($poolEnvPath, ($lines -join "`n"))
     Write-Host "[3/4] 已自动生成本机号池配置 pool\.env"
     return $apiKey
 }
 
-$pythonExe = [string](Ensure-PythonVenv | Select-Object -Last 1)
-Ensure-PoolDependencies
-$nodeExe = [string](Ensure-NodeExe | Select-Object -Last 1)
-$npmCmd = (Get-Command npm.cmd -ErrorAction SilentlyContinue).Source
-if (-not $npmCmd) { throw "未找到 npm.cmd，请修复 Node.js LTS 安装。" }
-
-$agentDir = Join-Path $root "canvas\canvas-agent"
-$webDir = Join-Path $root "canvas\web"
-$buildWeb = -not (Test-Path (Join-Path $webDir "dist\index.html"))
-if ($buildWeb) {
-    $version = [version](& $nodeExe -p "process.versions.node")
-    if (-not (($version.Major -eq 20 -and $version.Minor -ge 19) -or $version -ge [version]"22.12")) {
-        throw "当前 Node.js $version 无法构建前端，请安装 Node.js LTS（20.x 至少 20.19，或 22.12+）。"
+if (![Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {
+    throw "此启动包需要 Windows 10/11 x64。"
+}
+if (!(Resolve-BrowserPath)) { throw "请先安装 Microsoft Edge 或 Google Chrome，再双击启动。" }
+if (!(Test-Path -LiteralPath (Join-Path $root "canvas\web\package-lock.json"))) {
+    throw "请先把 ZIP 完整解压，再双击启动。"
+}
+$ports = @(18620, 17381, 3010, 19220)
+$busy = @([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
+    Where-Object { $_.Port -in $ports } | Select-Object -ExpandProperty Port -Unique)
+if ($busy.Count) {
+    if (Test-Path -LiteralPath $pidFile) {
+        $existing = Get-Content -LiteralPath $pidFile -Raw | ConvertFrom-Json
+        $running = @("web","pool","agent" | Where-Object {
+            $process = Get-Process -Id $existing.$_ -ErrorAction SilentlyContinue
+            $process -and $process.StartTime.ToUniversalTime().Ticks.ToString() -eq $existing.started.$_
+        })
+        if ($running.Count -eq 3 -and 3010 -in $busy -and 18620 -in $busy -and 17381 -in $busy) {
+            Write-Host "Muse Studio 已在运行，正在打开网页。"
+            Start-Process "http://127.0.0.1:3010"
+            exit 0
+        }
     }
+    throw "端口 $($busy -join ', ') 正在使用。请先关闭其他版本或占用端口的程序，再重新启动。未结束任何进程。"
 }
 
-$installOptions = @("--include=optional", "--prefer-offline", "--no-save", "--no-audit", "--no-fund")
-Push-Location -LiteralPath $agentDir
-try {
-    $buildAgent = -not (Test-Path "dist\index.js")
-    $arch = & $nodeExe -p "process.arch"
-    $codexPackage = "node_modules\@openai\codex-win32-$arch\package.json"
-    $scope = if ($buildAgent) { "--include=dev" } else { "--omit=dev" }
-    & $npmCmd ls --all $scope --silent | Out-Null
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $codexPackage) -or ($buildAgent -and -not (Test-Path "node_modules\.bin\tsc.cmd"))) {
-        Write-Host "[2/4] 正在补齐 Agent 依赖..."
-        if (Test-Path "node_modules\typescript") { $scope = "--include=dev" }
-        & $npmCmd install $scope @installOptions
-        if ($LASTEXITCODE -ne 0) { throw "Agent 依赖安装失败，请检查上方 npm 错误。" }
-        if (-not (Test-Path $codexPackage)) { throw "未能安装 Windows $arch 版 Codex，请检查 npm 下载日志。" }
-    }
-    if ($buildAgent) {
-        & $npmCmd run build -- --noEmitOnError
-        if ($LASTEXITCODE -ne 0) { throw "Agent 编译失败，请检查上方 TypeScript 错误。" }
-    }
-} finally { Pop-Location }
-
-if ($buildWeb) {
-    Write-Host "[2/4] 正在补齐前端依赖并构建页面..."
-    Push-Location -LiteralPath $webDir
-    try {
-        # 仅前端沿用锁文件中的 antd 6 与 Pro Components 组合。
-        & $npmCmd install --include=dev --legacy-peer-deps @installOptions
-        if ($LASTEXITCODE -ne 0) { throw "前端依赖安装失败，请检查上方 npm 错误。" }
-        & $npmCmd run build
-        if ($LASTEXITCODE -ne 0) { throw "前端构建失败，请检查上方 Vite 错误。" }
-    } finally { Pop-Location }
-}
-
+. (Join-Path $root "services\bootstrap.ps1")
+Write-Host "[3/4] 检查本机配置..."
 $poolKey = Ensure-PoolEnv
 
 function Ensure-AppShortcuts {
@@ -209,12 +132,13 @@ function Ensure-AppShortcuts {
     } catch { }
 }
 
-Ensure-AppShortcuts
-
 Write-Output "[4/4] 正在启动 Muse Studio 服务..."
 
 # 1. Start Muse Studio Pool (18620)
 $env:MUSE2API_HOME = Join-Path $root "pool"
+$env:MUSE2API_KEY = $poolKey
+$env:MUSE2API_PROFILE_ROOT = $profileDir
+try {
 $poolProc = Start-Process -FilePath $pythonExe -ArgumentList "-m", "uvicorn", "app:app", "--host", "127.0.0.1", "--port", "18620" -WorkingDirectory (Join-Path $root "pool") -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logDir "pool.out.log") -RedirectStandardError (Join-Path $logDir "pool.err.log")
 
 # 2. Start Muse Studio Agent (17381)
@@ -226,11 +150,17 @@ $agentProc = Start-Process -FilePath $nodeExe -ArgumentList "dist\index.js" -Wor
 $env:MUSE_STUDIO_WEB_PORT = "3010"
 $webProc = Start-Process -FilePath $nodeExe -ArgumentList "services\web_server.mjs" -WorkingDirectory $root -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logDir "web.out.log") -RedirectStandardError (Join-Path $logDir "web.err.log")
 
-@{
+$processInfo = @{
+    started = @{
+        pool = $poolProc.StartTime.ToUniversalTime().Ticks.ToString()
+        agent = $agentProc.StartTime.ToUniversalTime().Ticks.ToString()
+        web = $webProc.StartTime.ToUniversalTime().Ticks.ToString()
+    }
     pool = $poolProc.Id
     agent = $agentProc.Id
     web = $webProc.Id
-} | ConvertTo-Json | Set-Content $pidFile -Encoding UTF8
+}
+[IO.File]::WriteAllText($pidFile, ($processInfo | ConvertTo-Json))
 
 foreach ($check in @(
     @{ name = "pool"; url = "http://127.0.0.1:18620/healthz" },
@@ -245,14 +175,24 @@ foreach ($check in @(
         } catch { }
         Start-Sleep -Milliseconds 300
     }
-    if (-not $ok) { throw "$($check.name) 启动失败，请查看日志目录: $logDir" }
+    if (-not $ok) { throw "$($check.name) 启动失败，请查看 $logDir\$($check.name).err.log" }
+}
+$models = Invoke-RestMethod -Uri "http://127.0.0.1:18620/v1/models" -Headers @{ Authorization = "Bearer $poolKey" } -TimeoutSec 5
+if ("muse-video" -notin $models.data.id) { throw "未能连接 Muse 视频模型，请检查号池配置。" }
+} catch {
+    foreach ($child in @($webProc, $agentProc, $poolProc)) {
+        if ($child -and !$child.HasExited) { $child.Kill() }
+    }
+    throw
 }
 
+Ensure-AppShortcuts
+$launchLock.Dispose()
 Write-Output ""
 Write-Output "=========================================="
 Write-Output "  Muse Studio 已就绪！"
 Write-Output "  画布主页 : http://127.0.0.1:3010"
-Write-Output "  月域号池 : http://127.0.0.1:18620/admin?key=$poolKey"
+Write-Output "  月域号池 : http://127.0.0.1:3010/pool"
 Write-Output "  Agent    : http://127.0.0.1:17381"
 Write-Output "=========================================="
 

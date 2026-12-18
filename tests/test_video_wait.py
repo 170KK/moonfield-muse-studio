@@ -11,12 +11,13 @@ import engine
 
 
 class VideoWaitTest(unittest.TestCase):
-    def wait(self, text, *, ready=None, options=(), timeout=180, cover=False, followup=False, progress=None):
+    def wait(self, text, *, ready=None, options=(), timeout=180, cover=False, followup=False, progress=None, player=None):
         clock = SimpleNamespace(now=0.0)
         clock.time = lambda: clock.now
         clock.sleep = lambda seconds: setattr(clock, "now", clock.now + seconds)
         waiter = object.__new__(engine.MuseEngine)
         waiter._scroll_bottom = lambda: None
+        waiter._open_turn_video = player or (lambda followup: None)
         waiter._capture_thread_meta = lambda: {"thread_url": "/thread/test", "reply_text": text}
         waiter.page = SimpleNamespace(js=lambda script: json.dumps({
             "cnt": 1, "txt": text, "opts": options, "path": "/thread/test",
@@ -50,6 +51,13 @@ class VideoWaitTest(unittest.TestCase):
 
     def test_followup(self):
         self.assertEqual(self.wait("收到，马上处理。", ready=105, followup=True)["vSrc"], "blob:new")
+
+    def test_lazy_video_player(self):
+        def open_player(followup):
+            self.assertTrue(followup)
+            return {"vSrc": "blob:movie", "tid": "video-player"}
+        result = self.wait("生成好了", cover=True, followup=True, player=open_player)
+        self.assertEqual(result["vSrc"], "blob:movie")
 
     def test_real_confirmation(self):
         for text, options in (("请确认是否继续", []), ("选择画幅", ["横屏", "竖屏"])):

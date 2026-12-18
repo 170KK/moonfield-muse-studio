@@ -1,15 +1,14 @@
 $pidFile = Join-Path $PSScriptRoot "data\pids.json"
-if (Test-Path $pidFile) {
-    $pids = Get-Content $pidFile -Raw | ConvertFrom-Json
-    foreach ($p in @($pids.pool, $pids.agent, $pids.web)) {
-        if ($p) { & taskkill.exe /PID $p /T /F 2>$null | Out-Null }
+if (Test-Path -LiteralPath $pidFile) {
+    $pids = Get-Content -LiteralPath $pidFile -Raw | ConvertFrom-Json
+    foreach ($name in @("web", "agent", "pool")) {
+        if (!$pids.$name) { continue }
+        $proc = Get-Process -Id $pids.$name -ErrorAction SilentlyContinue
+        if ($proc -and $proc.StartTime.ToUniversalTime().Ticks.ToString() -eq $pids.started.$name) {
+            & taskkill.exe /PID $proc.Id /T /F | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Could not stop $name." }
+        }
     }
-    Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
-}
-foreach ($port in @(18620, 17381, 3010)) {
-    $conns = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
-    foreach ($c in $conns) {
-        if ($c.OwningProcess) { & taskkill.exe /PID $c.OwningProcess /T /F 2>$null | Out-Null }
-    }
+    Remove-Item -LiteralPath $pidFile -Force
 }
 Write-Output "Muse Studio stopped."

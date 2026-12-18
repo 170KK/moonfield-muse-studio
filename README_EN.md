@@ -26,7 +26,7 @@
 - **Up to 60s (1-Minute) Long Video Generation & Live Transfer Progress**: Lifts the 10-second cap to `1–60s` with quick duration presets (`5s / 10s / 15s / 30s / 45s / 1m`), synchronized native audio generation toggle, automatic backend timeout scaling, and live progress bars + cloud-render / large-MP4 return-transfer stage indicators directly on canvas video nodes.
 - **MoonField Multimodal Account Pool**: Built-in local pool console with one-click popup login, native image-attachment vision support in `/v1/responses` & `/v1/chat/completions`, and automatic background shutdown when all Muse Studio browser tabs close.
 - **Multi-Provider AI Agent (Bring Your Own AI)**: Supports both **Codex (local CLI)** and **any OpenAI-compatible API** (1-click presets for OpenAI, DeepSeek, Qwen/DashScope, OpenRouter, and local Ollama) with full canvas tool-calling and **"Add to Chat"** node actions.
-- **Zero-Setup One-Click Bootstrap**: Automatically detects/installs Python & Node.js, creates `.venv`, installs dependencies, detects Chrome/Edge, generates a unique local API key, and auto-opens `http://127.0.0.1:3010` with zero manual key copying.
+- **Windows launcher** downloads runtimes and dependencies into the extracted folder, detects Chrome or Edge, generates a unique local API key and opens the web app automatically.
 
 ---
 
@@ -41,27 +41,15 @@
 
 ---
 
-## Quick Start (Windows — Beginner Friendly)
+## Quick Start for Windows x64
 
-> Works on a fresh Windows PC as long as **Google Chrome** or **Microsoft Edge** is installed.
+Use Windows 10 or 11 with Chrome or Edge and internet access. No preinstalled Python, Node.js, Git or winget is required.
 
-### Option 1: One-Line Terminal Download & Launch (No Git Required)
-Open PowerShell (`Win + R` -> `powershell`) and paste this single command:
+1. [Download the source ZIP](https://github.com/170KK/moonfield-muse-studio/archive/refs/heads/main.zip) and extract it to a writable folder with a short path.
+2. Double-click **启动 Muse Studio.bat**. Keep the window open while the first launch downloads several hundred MB and builds the app. Runtimes stay in the project directory.
+3. When [Muse Studio](http://127.0.0.1:3010) opens, add your own Muse account in the pool. The local API key is configured automatically.
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$d=Join-Path $env:USERPROFILE 'Muse-Studio'; $z=Join-Path $env:TEMP 'muse-studio.zip'; Invoke-WebRequest -Uri 'https://github.com/170KK/moonfield-muse-studio/archive/refs/heads/main.zip' -OutFile $z; Expand-Archive -Path $z -DestinationPath $env:TEMP -Force; if (Test-Path $d) { Remove-Item -Recurse -Force $d }; Move-Item (Join-Path $env:TEMP 'moonfield-muse-studio-main') $d; Remove-Item $z -Force; Set-Location $d; .\start_muse_studio.ps1"
-```
-
-Or if `git` is already installed:
-```powershell
-git clone https://github.com/170KK/moonfield-muse-studio.git; cd moonfield-muse-studio; powershell -NoProfile -ExecutionPolicy Bypass -File .\start_muse_studio.ps1
-```
-
-### Option 2: Download ZIP & Double-Click
-1. Click **`<> Code` → `Download ZIP`** and extract to any folder (e.g. `D:\Muse-Studio`).
-2. Double-click **`启动 Muse Studio.bat`** in the root folder.
-   - On **first launch**, it automatically installs Python 3.11 / Node.js LTS (via `winget` if missing), creates `.venv` and installs packages, generates `pool/.env` with a fresh random key, starts **Pool (`18620`)**, **Agent (`17381`)**, and **Web (`3010`)**, and opens `http://127.0.0.1:3010` in your browser.
-3. To stop all services, double-click **`停止 Muse Studio.bat`**.
+Run the same launcher after a download failure. Allow access to NuGet, nodejs.org, PyPI, files.pythonhosted.org and npm. If ports 3010, 17381, 18620 or 19220 are busy, close the conflicting application first. Check data/logs for startup errors and redact credentials before sharing logs. After your tasks finish, double-click **停止 Muse Studio.bat** to stop the services. Keep your installation and browser data private.
 
 ---
 

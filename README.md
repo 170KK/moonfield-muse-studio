@@ -26,7 +26,7 @@
 - **单节点最长 60 秒（1 分钟）长视频 & 实时回传进度**：解除 10 秒时长限制，支持 `1～60s` 滑块与一键快捷档位（`5s / 10s / 15s / 30s / 45s / 1分钟`）及原生环境音/人声同步生成开关；后端自动扩容长视频超时上限，并在画布节点内实时展示百分比进度条与云端分段合成 / 大体积成片回传阶段提示。
 - **月域号池引擎（多模态视觉对话 + 多账号智能去重调度）**：内置本地号池控制台，支持弹窗一键登录抓号（老号重登自动原地刷新 Cookie，不重复建号）；`/v1/responses` 与 `/v1/chat/completions` 原生支持参考图上传与多模态视觉拆解，关闭全部网页标签页后号池与后台服务自动同步退出。
 - **多模型 AI Agent（可接入任意大模型）**：右侧助手同时支持 **Codex（本机 CLI）** 与 **自定义 OpenAI 兼容 API**（内置 OpenAI、DeepSeek、通义千问、OpenRouter、本地 Ollama 一键预设），可直接调用 `读取画布`、`创建节点`、`生成图片/视频` 等全套画布工具，也支持选中画布节点一键 **「添加到对话」**。
-- **零门槛一键自举部署**：首次运行自动检测/安装 Python 与 Node.js、自动建立虚拟环境与安装依赖、自动探测本机 Chrome/Edge 并生成随机号池密钥与浏览器隔离目录，网页端自动免密连接本机号池与 Agent。
+- **Windows 一键启动**　程序在解压目录内自动下载运行环境、安装依赖、检测 Chrome 或 Edge 并生成本机随机密钥。网页自动连接号池与 Agent。
 
 ---
 
@@ -41,27 +41,20 @@
 
 ---
 
-## 小白一键启动教程（Windows）
+## Windows 一键启动
 
-> 适用场景：一台什么环境都没有的全新 Windows 电脑，只需确保装有 **Google Chrome** 或 **Microsoft Edge** 浏览器。
+适用于 Windows 10/11 x64，需要联网，并装有 Edge 或 Chrome。无需预装 Python、Node.js、Git 或 winget。
 
-### 方式一：终端一键拉取并启动（推荐，无需装 Git）
-按 `Win + R` 输入 `powershell` 回车，复制粘贴下面整行命令回车即可全自动下载、装环境并启动：
+1. [下载 GitHub 源码 ZIP](https://github.com/170KK/moonfield-muse-studio/archive/refs/heads/main.zip)，右键选择「全部解压」。建议放在有写入权限的短路径，例如 `D:\Muse`。
+2. 打开解压后的文件夹，双击 **启动 Muse Studio.bat**。首次启动会下载数百 MB 并构建网页，请保持窗口打开。
+3. 浏览器自动打开 [Muse Studio](http://127.0.0.1:3010)。进入「号池管理」，用自己的 Muse 账号登录。日常生图、生视频无需另外填写 API Key。
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$d=Join-Path $env:USERPROFILE 'Muse-Studio'; $z=Join-Path $env:TEMP 'muse-studio.zip'; Invoke-WebRequest -Uri 'https://github.com/170KK/moonfield-muse-studio/archive/refs/heads/main.zip' -OutFile $z; Expand-Archive -Path $z -DestinationPath $env:TEMP -Force; if (Test-Path $d) { Remove-Item -Recurse -Force $d }; Move-Item (Join-Path $env:TEMP 'moonfield-muse-studio-main') $d; Remove-Item $z -Force; Set-Location $d; .\start_muse_studio.ps1"
-```
+以后直接双击同一个启动文件。已运行时会打开网页。需要退出时先等任务完成，再双击 **停止 Muse Studio.bat**。
 
-如果本机已安装 `git`，也可以用：
-```powershell
-git clone https://github.com/170KK/moonfield-muse-studio.git; cd moonfield-muse-studio; powershell -NoProfile -ExecutionPolicy Bypass -File .\start_muse_studio.ps1
-```
-
-### 方式二：手动下载压缩包启动
-1. 点击页面右上角绿色 **`<> Code` → `Download ZIP`** 下载并解压到任意目录（建议英文路径，如 `D:\Muse-Studio`）。
-2. 双击根目录下的 **`启动 Muse Studio.bat`**。
-   - **首次运行**会自动完成：检测并安装 Python 3.11 / Node.js LTS（若未安装会通过 `winget` 自动安装）→ 创建 `.venv` 并安装依赖 → 生成本机随机配置 `pool/.env` → 启动 **号池 (`18620`)**、**Agent (`17381`)** 与 **前端 (`3010`)** → 自动在浏览器打开 `http://127.0.0.1:3010`。
-3. 如需停止全部后台服务，双击 **`停止 Muse Studio.bat`** 即可。
+- **下载中断**　恢复网络后重新双击启动。需能访问 NuGet、nodejs.org、PyPI、files.pythonhosted.org 和 npm 官方仓库。环境保存在本目录 `data/runtime`，不会修改系统 PATH。
+- **端口占用**　请先关闭已启动的旧版本或占用提示端口的程序。默认使用 3010、17381、18620、19220。
+- **启动报错**　保留错误窗口，查看 `data/logs` 中对应服务的日志。求助时请隐藏密钥、Cookie 和账号信息。
+- **保留数据**　请勿删除或分享已运行的目录。更新前备份 `data`、`pool/data`、`pool/.env`，并保留浏览器本地站点数据。
 
 ---
 

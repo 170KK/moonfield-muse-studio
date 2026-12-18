@@ -1298,6 +1298,46 @@ class MuseEngine:
         except Exception:  # noqa: BLE001
             pass
 
+    def _open_turn_video(self, followup: bool) -> dict | None:
+        """有些 MP4 气泡仅显示封面，直到打开播放器才挂载视频源。"""
+        raw = self.page.js(r"""(function(followup){
+            const chat = document.querySelector('#hatch-chat-scroll, [role="log"]');
+            if (!chat) return null;
+            const user = Array.from(chat.querySelectorAll('div[class*="chat-user-bubble"], [data-testid*="user-message"]')).pop();
+            if (followup && !user) return null;
+            const cards = Array.from(chat.querySelectorAll('button[aria-label], [role="button"][aria-label], [data-testid="hatch-chat-attachment-presentation-video"]'));
+            const card = cards.reverse().find(el => {
+                if (el.closest('form, [class*="user-bubble"], [data-testid*="user-message"]')) return false;
+                if (user && !(user.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+                return /^(打开|播放|open|play).*\.(mp4|webm|mov)\b/i.test(el.getAttribute('aria-label') || '')
+                    || el.matches('[data-testid="hatch-chat-attachment-presentation-video"]');
+            });
+            if (!card) return null;
+            const button = card.closest('button, [role="button"]') || card;
+            if (button.disabled || button.getAttribute('aria-disabled') === 'true') return null;
+            const before = new Set(document.querySelectorAll('video'));
+            button.click();
+            return new Promise(resolve => {
+                let tries = 0;
+                const timer = setInterval(() => {
+                    const v = Array.from(document.querySelectorAll('video')).find(el =>
+                        (!before.has(el) || button.contains(el)) && (el.currentSrc || el.src)
+                        && el.videoWidth && el.videoHeight
+                        && (button.contains(el) || el.closest('[aria-label*="视频播放器"], [aria-label*="video player" i]')));
+                    if (v) {
+                        clearInterval(timer);
+                        const src = v.currentSrc || v.src;
+                        resolve(JSON.stringify({tid:'video-player', src, vSrc:src, hasVideo:true,
+                            afterLastUser:true, w:v.videoWidth, h:v.videoHeight}));
+                    } else if (++tries >= 32) {
+                        clearInterval(timer);
+                        resolve(null);
+                    }
+                }, 250);
+            });
+        })(%s)""" % json.dumps(followup), await_promise=True, timeout=12)
+        return json.loads(raw) if isinstance(raw, str) else None
+
     def _wait_attachment(self, baseline_src: str, timeout: int, expect: str,
                          on_progress=None, base_agent_cnt: int = 0,
                          base_att_cnt: int = 0, stop_event=None, baseline_sources=None,
@@ -1314,6 +1354,7 @@ class MuseEngine:
         last_activity = t_start
         progress_sent = 0
         reported_thread = ""
+        next_player_check = 0
         resent = False
         while time.time() < deadline:
             if stop_event is not None and stop_event.is_set():
@@ -1454,6 +1495,12 @@ class MuseEngine:
                 elif milestone > progress_sent:
                     self._emit_progress(on_progress, milestone, stage_msg)
                     progress_sent = milestone
+
+            if expect == "video" and (is_new_agent_reply or has_pending_card_now) and not has_stop and elapsed >= next_player_check:
+                next_player_check = elapsed + 12
+                player = self._open_turn_video(is_followup)
+                if player and player["vSrc"] not in baseline_sources:
+                    return player
 
             # 发出 12 秒后若输入框里还留着文字 / 附件 = 这条消息没发出去，补点一次发送；45 秒仍没发出就报错。
             if elapsed > (12.0 if is_followup else 25.0) and not is_new_agent_reply:

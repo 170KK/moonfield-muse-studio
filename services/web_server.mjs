@@ -66,12 +66,10 @@ async function shutdownAllServices() {
     console.log("All Muse Studio browser tabs closed. Shutting down background services...");
     try {
         if (fs.existsSync(PID_FILE)) {
-            const pids = JSON.parse(fs.readFileSync(PID_FILE, "utf8"));
-            await Promise.all([killPidTree(pids.pool), killPidTree(pids.agent)]);
-            try {
+            const pids = JSON.parse(fs.readFileSync(PID_FILE, "utf8").replace(/^\uFEFF/, ""));
+            if (pids.web === process.pid) {
+                await Promise.all([killPidTree(pids.pool), killPidTree(pids.agent)]);
                 fs.unlinkSync(PID_FILE);
-            } catch {
-                // ignore
             }
         }
     } catch {

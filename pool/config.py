@@ -15,7 +15,7 @@ def _load_dotenv():
     if not os.path.isfile(env_path):
         return
     try:
-        with open(env_path, encoding="utf-8") as f:
+        with open(env_path, encoding="utf-8-sig") as f:
             for line in f:
                 s = line.strip()
                 if not s or s.startswith("#") or "=" not in s:

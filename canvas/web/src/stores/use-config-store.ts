@@ -542,10 +542,10 @@ if (typeof window !== "undefined") {
             if (!data?.ok || !data.apiKey) return;
             const poolUrl = data.url || "http://127.0.0.1:18620/v1";
             const state = useConfigStore.getState();
-            const isLocalPoolUrl = (u?: string) => !u || /127\.0\.0\.1:186(?:10|20)|localhost:186(?:10|20)/.test(u);
+            const isLocalPoolUrl = (u?: string) => /^http:\/\/(?:127\.0\.0\.1|localhost):186(?:10|20)(?:\/v1)?\/?$/i.test(u?.trim() || "");
             let changed = false;
             const nextChannels = state.config.channels.map((ch) => {
-                if (ch.id === "default" && isLocalPoolUrl(ch.baseUrl)) {
+                if (ch.id === "default" && (!ch.baseUrl || isLocalPoolUrl(ch.baseUrl))) {
                     if (ch.apiKey !== data.apiKey || ch.baseUrl !== poolUrl) {
                         changed = true;
                         return { ...ch, baseUrl: poolUrl, apiKey: data.apiKey! };
@@ -557,11 +557,14 @@ if (typeof window !== "undefined") {
                 return ch;
             });
             const defaultChannel = nextChannels.find((ch) => ch.id === "default");
-            const shouldUpdateRoot = (isLocalPoolUrl(state.config.baseUrl) || !state.config.apiKey) && (state.config.apiKey !== data.apiKey || state.config.baseUrl !== poolUrl);
+            const shouldUpdateRoot = (!state.config.baseUrl || isLocalPoolUrl(state.config.baseUrl)) && (state.config.apiKey !== data.apiKey || state.config.baseUrl !== poolUrl);
             if (!changed && !shouldUpdateRoot) return;
-            state.updateConfig({
-                channels: nextChannels,
-                ...(shouldUpdateRoot && defaultChannel ? { apiKey: data.apiKey, baseUrl: poolUrl } : {}),
+            useConfigStore.setState({
+                config: {
+                    ...state.config,
+                    channels: nextChannels,
+                    ...(shouldUpdateRoot && defaultChannel ? { apiKey: data.apiKey, baseUrl: poolUrl } : {}),
+                },
             });
         })
         .catch(() => {

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -55,8 +56,12 @@ def video_thumbnail(media_dir: str, cache_dir: str, name: str) -> Path:
             with _workers:
                 with tempfile.NamedTemporaryFile(dir=cache, suffix=".jpg", delete=False) as f:
                     temporary = Path(f.name)
+                ffmpeg = shutil.which("ffmpeg")
+                if not ffmpeg:
+                    from imageio_ffmpeg import get_ffmpeg_exe
+                    ffmpeg = get_ffmpeg_exe()
                 subprocess.run([
-                    "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                    ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
                     # Force a local video container, never a playlist or remote URL.
                     "-protocol_whitelist", "file", "-f", fmt, "-threads", "1",
                     "-i", str(source), "-map", "0:v:0", "-frames:v", "1",
