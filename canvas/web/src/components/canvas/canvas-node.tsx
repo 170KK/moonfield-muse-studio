@@ -7,6 +7,7 @@ import { formatBytes } from "@/lib/image-utils";
 import { pickImageSource } from "@/lib/image-thumbnail";
 import { previewUrlFor, subscribeImagePreviews, getImagePreviewRevision } from "@/services/image-storage";
 import { getNodeDefinition } from "@/lib/canvas/node-registry";
+import { expandedVideoOffset } from "@/lib/canvas/canvas-node-geometry";
 import { buildNodeContext } from "@/lib/canvas/plugin-node-context";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasResourceMentionTextarea } from "./canvas-resource-mention-textarea";
@@ -884,7 +885,7 @@ function VideoNodeContent({ node, theme, scale, batchExpanded, onToggleBatch, on
         return (
             <div className="flex h-full w-full flex-col items-center justify-center gap-3" style={{ color: theme.node.placeholder }}>
                 <Video className="size-7 opacity-35" />
-                <span className="text-sm">{t("canvas.node.emptyVideo")}</span>
+                <span className="text-sm">{node.metadata?.museReplyText && node.metadata.museThreadUrl ? "等待确认，请在 Muse 对话中继续" : t("canvas.node.emptyVideo")}</span>
             </div>
         );
 
@@ -967,20 +968,13 @@ function ExpandedVideoCard({
 }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const { t } = useTranslation();
-    const count = node.metadata?.videos?.length || 0;
-    const columns = Math.min(count, 4);
-    const rows = Math.ceil(count / columns);
-    const rootSlot = (rows - 1) * columns;
-    const slot = index >= rootSlot ? index + 1 : index;
-    const column = slot % columns;
-    const row = Math.floor(slot / columns);
-    const x = column * (node.width + 18);
-    const y = (row - rows + 1) * (node.height + 18);
+    const { x, y } = expandedVideoOffset(node, index);
     const isLoading = video.status === "loading";
     const isError = video.status === "error";
 
     return (
         <div
+            data-video-slot={video.id}
             className="absolute z-20 overflow-hidden rounded-[18px] border shadow-[0_18px_50px_rgba(28,25,23,.18)]"
             style={{
                 left: x,
@@ -1011,6 +1005,8 @@ function ExpandedVideoCard({
                 <div className="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center" style={{ background: theme.node.fill, color: isError ? theme.node.text : theme.node.activeStroke }}>
                     {isError ? (
                         <span className="text-xs leading-5 text-red-400">{video.errorDetails || t("canvas.node.failed")}</span>
+                    ) : video.waitingThreadUrl ? (
+                        <span className="text-sm">等待确认，请在 Muse 对话中继续</span>
                     ) : null}
                 </div>
             )}
@@ -1032,7 +1028,7 @@ function ExpandedVideoCard({
                         <Trash2 className="size-3" />
                     </button>
                 </div>
-            ) : isError ? (
+            ) : isError || video.waitingThreadUrl ? (
                 <button type="button" className="absolute right-2.5 top-2.5 grid size-8 place-items-center rounded-lg border shadow-sm transition hover:scale-[1.02]" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }} title={t("common.delete")} onClick={(event) => (event.stopPropagation(), onDelete())}>
                     <Trash2 className="size-3.5" />
                 </button>

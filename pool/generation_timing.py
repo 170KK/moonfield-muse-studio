@@ -50,7 +50,7 @@ class TaskTiming:
         self.store.update_task(self.task_id, status="processing", started_at=time.time())
 
     def account(self, aid, attempt):
-        self.store.update_task(self.task_id, account=aid, attempt=attempt)
+        self.store.update_task(self.task_id, account=aid, attempt=attempt, thread_url="")
 
     def error(self, message):
         self.store.update_task(self.task_id, last_error=message)

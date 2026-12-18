@@ -59,7 +59,7 @@ import { buildCanvasResourceReferences, buildNodeMentionReferences, getGroupReso
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
 import { applyNodeConfigPatch, audioMetadata, buildAudioGenerationMetadata, buildImageGenerationMetadata, createCanvasNode, imageMetadata, videoMetadata } from "@/lib/canvas/canvas-node-factory";
 import { autoArrangeCanvasNodes } from "@/lib/canvas/canvas-auto-layout";
-import { applyGroupSelection, applyUngroupSelection, canGroupSelectedNodes, canUngroupSelectedNodes, collectGroupMemberNodes, findBlankCanvasRect, findContainingGroupId, findGroupDropTarget, focusViewportForNode, getConnectionTargetAnchor, getGroupWrapRect, nodeBounds, normalizeConnection, snapNodesIntoGroup } from "@/lib/canvas/canvas-node-geometry";
+import { applyGroupSelection, applyUngroupSelection, canGroupSelectedNodes, canUngroupSelectedNodes, collectGroupMemberNodes, expandedVideoOffset, findBlankCanvasRect, findContainingGroupId, findGroupDropTarget, focusViewportForNode, getConnectionTargetAnchor, getGroupWrapRect, nodeBounds, normalizeConnection, snapNodesIntoGroup } from "@/lib/canvas/canvas-node-geometry";
 import {
     applyPromptParameters,
     audioExtension,
@@ -94,6 +94,7 @@ import {
     type CanvasNodeData,
     type CanvasNodeImage,
     type CanvasNodeText,
+    type CanvasNodeVideo,
     type CanvasNodeMetadata,
     type CanvasNodeTypeId,
     type ConnectionHandle,
@@ -142,6 +143,21 @@ const NODE_STATUS_IDLE = "idle" as const;
 const NODE_STATUS_LOADING = "loading" as const;
 const NODE_STATUS_SUCCESS = "success" as const;
 const NODE_STATUS_ERROR = "error" as const;
+
+function fillVideoSlot(videos: CanvasNodeVideo[], slotId: string, video: UploadedFile, source?: Pick<CanvasNodeVideo, "museAccountId" | "museThreadUrl">): CanvasNodeVideo[] {
+    return videos.map((v) => v.id !== slotId ? v : {
+        ...v,
+        ...source,
+        status: NODE_STATUS_SUCCESS,
+        waitingThreadUrl: undefined,
+        content: video.url,
+        storageKey: video.storageKey,
+        naturalWidth: video.width || v.naturalWidth,
+        naturalHeight: video.height || v.naturalHeight,
+        bytes: video.bytes,
+        mimeType: video.mimeType || "video/mp4",
+    });
+}
 
 function applyGeneratedVideo(item: CanvasNodeData, video: UploadedFile, extra: CanvasNodeData["metadata"] = {}): CanvasNodeData {
     const videoSize = fitNodeSize(video.width || item.width, video.height || item.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
@@ -274,6 +290,7 @@ function InfiniteCanvasPage() {
     const [batchDownloadOpen, setBatchDownloadOpen] = useState(false);
     const [projectLoaded, setProjectLoaded] = useState(false);
     const [toolbarNodeId, setToolbarNodeId] = useState<string | null>(null);
+    const [toolbarVideoId, setToolbarVideoId] = useState<string | null>(null);
     const [nodeImageSettingsOpen, setNodeImageSettingsOpen] = useState(false);
     const [dialogNodeId, setDialogNodeId] = useState<string | null>(null);
     const [infoNodeId, setInfoNodeId] = useState<string | null>(null);
@@ -596,6 +613,8 @@ function InfiniteCanvasPage() {
 
                 // 逐项落盘 Muse 本轮产生的所有媒体，并将视频/图片自动展示到画布上！
                 const currentTarget = nodesRef.current.find((n) => n.id === nodeId) || targetNode;
+                const slots = currentTarget.metadata?.videos || [];
+                const pending = threadUrl && slots.find((v) => v.waitingThreadUrl === threadUrl);
                 let targetFilled = Boolean(currentTarget.metadata?.content);
                 let patchedTarget: CanvasNodeData | null = null;
                 const spawnedNodes: CanvasNodeData[] = [];
@@ -617,7 +636,11 @@ function InfiniteCanvasPage() {
 
                     if (m.kind === "video") {
                         const stored = await storeGeneratedVideo({ blob: m.blob, url: m.url, mimeType: m.mimeType });
-                        if (currentTarget.type === CanvasNodeType.Video && !targetFilled) {
+                        if (pending && !patchedTarget && currentTarget.metadata?.content) {
+                            const videos = fillVideoSlot(slots, pending.id, stored, { museAccountId: resolvedAccountId, museThreadUrl: resolvedThreadUrl });
+                            patchedTarget = { ...currentTarget, metadata: { ...currentTarget.metadata, videos } };
+                            storedMediaByIdx.set(idx, { url: stored.url, kind: "video", canvasNodeId: nodeId });
+                        } else if (currentTarget.type === CanvasNodeType.Video && !targetFilled) {
                             const slotId = nanoid();
                             patchedTarget = applyGeneratedVideo(currentTarget, stored, {
                                 prompt: currentTarget.metadata?.prompt || text,
@@ -626,6 +649,8 @@ function InfiniteCanvasPage() {
                                     {
                                         id: slotId,
                                         status: NODE_STATUS_SUCCESS,
+                                        museThreadUrl: resolvedThreadUrl,
+                                        museAccountId: resolvedAccountId,
                                         content: stored.url,
                                         storageKey: stored.storageKey,
                                         naturalWidth: stored.width || currentTarget.width,
@@ -667,6 +692,8 @@ function InfiniteCanvasPage() {
                                         {
                                             id: slotId,
                                             status: NODE_STATUS_SUCCESS,
+                                            museThreadUrl: resolvedThreadUrl,
+                                            museAccountId: resolvedAccountId,
                                             content: stored.url,
                                             storageKey: stored.storageKey,
                                             naturalWidth: stored.width || vidSize.width,
@@ -963,7 +990,7 @@ function InfiniteCanvasPage() {
             const hide = message.loading("正在打开号池隔离 Muse 浏览器原窗口...", 0);
             try {
                 await openMuseInspectWindow(effectiveConfig, {
-                    taskId: targetNode.metadata?.videoTaskId,
+                    taskId: targetNode.metadata?.museThreadUrl && targetNode.metadata.museAccountId ? undefined : targetNode.metadata?.videoTaskId,
                     accountId: targetNode.metadata?.museAccountId,
                     threadUrl: targetNode.metadata?.museThreadUrl,
                 });
@@ -1766,7 +1793,19 @@ function InfiniteCanvasPage() {
     // The toolbar follows a single selected node selected by click, creation, marquee, or keyboard.
     // It stays hidden for multi-selection and while isNodeDragging is true.
     const singleSelectedNodeId = selectedNodeIds.size === 1 ? Array.from(selectedNodeIds)[0] : null;
-    const toolbarNode = (toolbarNodeId ? nodeById.get(toolbarNodeId) || null : null) || (singleSelectedNodeId ? nodeById.get(singleSelectedNodeId) || null : null);
+    const toolbarRoot = (toolbarNodeId ? nodeById.get(toolbarNodeId) || null : null) || (singleSelectedNodeId ? nodeById.get(singleSelectedNodeId) || null : null);
+    const expandedVideo = toolbarRoot?.type === CanvasNodeType.Video && expandedBatchNodeIds.has(toolbarRoot.id);
+    const otherVideos = expandedVideo ? toolbarRoot.metadata?.videos?.filter((v) => v.id !== (toolbarRoot.metadata?.primaryVideoId || toolbarRoot.metadata?.videos?.[0]?.id)) : undefined;
+    const toolbarVideo = otherVideos?.find((v) => v.id === toolbarVideoId);
+    let toolbarNode = toolbarRoot;
+    if (toolbarRoot && otherVideos && toolbarVideo) {
+        const offset = expandedVideoOffset(toolbarRoot, otherVideos.indexOf(toolbarVideo));
+        toolbarNode = {
+            ...toolbarRoot,
+            position: { x: toolbarRoot.position.x + offset.x, y: toolbarRoot.position.y + offset.y },
+            metadata: { ...toolbarVideo },
+        };
+    }
     const infoNode = infoNodeId ? nodeById.get(infoNodeId) || null : null;
     const cropNode = cropNodeId ? nodeById.get(cropNodeId) || null : null;
     const maskEditNode = maskEditNodeId ? nodeById.get(maskEditNodeId) || null : null;
@@ -1806,7 +1845,8 @@ function InfiniteCanvasPage() {
         if (!expandedBatchNodeIds.size) return;
         const handleOutsidePointerDown = (event: PointerEvent) => {
             const target = event.target instanceof Element ? event.target : null;
-            if (target?.closest("[data-batch-root='true']") || target?.closest(".ant-modal-wrap") || target?.closest("[data-muse-chat-window='true']")) return;
+            if (target?.closest("[data-batch-root='true'], [data-node-toolbar], .ant-modal-wrap, [data-muse-chat-window='true']")) return;
+            setToolbarVideoId(null);
             setExpandedBatchNodeIds(new Set());
         };
         window.addEventListener("pointerdown", handleOutsidePointerDown, true);
@@ -2390,6 +2430,8 @@ function InfiniteCanvasPage() {
             setHoveredNodeId(null);
             setSelectedConnectionId(null);
             setExpandedBatchNodeIds((current) => (current.size && (!current.has(nodeId) || current.size > 1) ? new Set(current.has(nodeId) ? [nodeId] : []) : current));
+            const slot = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-video-slot]") : null;
+            setToolbarVideoId(slot?.dataset.videoSlot || null);
             const { nextSelected } = selectNodeByEvent(event, nodeId);
             pendingSelectionRef.current = nextSelected;
         },
@@ -2840,6 +2882,7 @@ function InfiniteCanvasPage() {
     }, []);
 
     const toggleBatchExpanded = useCallback((nodeId: string) => {
+        setToolbarVideoId(null);
         setExpandedBatchNodeIds((current) => {
             const next = new Set(current);
             if (next.has(nodeId)) next.delete(nodeId);
@@ -2873,6 +2916,9 @@ function InfiniteCanvasPage() {
                             bytes: video.bytes,
                             mimeType: video.mimeType,
                             primaryVideoId: video.id,
+                            videoTaskId: video.videoTaskId,
+                            museAccountId: video.museAccountId,
+                            museThreadUrl: video.museThreadUrl,
                         },
                     };
                 }
@@ -4361,6 +4407,9 @@ function InfiniteCanvasPage() {
                         {
                             id: sourceNode.metadata.primaryVideoId || nanoid(),
                             status: NODE_STATUS_SUCCESS,
+                            videoTaskId: sourceNode.metadata.videoTaskId,
+                            museThreadUrl: sourceNode.metadata.museThreadUrl,
+                            museAccountId: sourceNode.metadata.museAccountId,
                             content: sourceNode.metadata.content,
                             storageKey: sourceNode.metadata.storageKey,
                             naturalWidth: sourceNode.metadata.naturalWidth || sourceNode.width,
@@ -4430,6 +4479,12 @@ function InfiniteCanvasPage() {
                     videos: retryRefVideos,
                     audios: generationContext.referenceAudios,
                 });
+                if (task.provider === "openai") {
+                    setNodes((prev) => prev.map((item) => item.id !== nodeId ? item : {
+                        ...item,
+                        metadata: { ...item.metadata, videos: item.metadata?.videos?.map((v) => v.id === newSlotId ? { ...v, videoTaskId: task.id } : v) },
+                    }));
+                }
                 const rawResult = await waitForVideoGenerationTask(generationConfig, task, {
                     signal: controller.signal,
                     onProgress: ({ progress, stageText }) => {
@@ -4483,20 +4538,8 @@ function InfiniteCanvasPage() {
                                       },
                                   ]
                                 : prevHistory;
-                        const videos = (item.metadata?.videos || []).map((v) =>
-                            v.id === newSlotId
-                                ? {
-                                      ...v,
-                                      status: NODE_STATUS_SUCCESS,
-                                      content: video.url,
-                                      storageKey: video.storageKey,
-                                      naturalWidth: video.width || v.naturalWidth,
-                                      naturalHeight: video.height || v.naturalHeight,
-                                      bytes: video.bytes,
-                                      mimeType: video.mimeType || "video/mp4",
-                                  }
-                                : v,
-                        );
+                        const source = { museThreadUrl: rawResult.museThreadUrl, museAccountId: rawResult.museAccountId };
+                        const videos = fillVideoSlot(item.metadata?.videos || [], newSlotId, video, source);
                         const shouldPromote = !item.metadata?.content;
                         return {
                             ...item,
@@ -4507,10 +4550,7 @@ function InfiniteCanvasPage() {
                                 model: generationConfig.model,
                                 videos,
                                 primaryVideoId: shouldPromote ? newSlotId : item.metadata?.primaryVideoId || videos[0]?.id,
-                                ...(rawResult.museThreadUrl ? { museThreadUrl: rawResult.museThreadUrl } : {}),
-                                ...(rawResult.museAccountId ? { museAccountId: rawResult.museAccountId } : {}),
-                                ...(rawResult.museReplyText ? { museReplyText: rawResult.museReplyText } : {}),
-                                ...(nextHistory.length ? { museChatHistory: nextHistory } : {}),
+                                ...(shouldPromote ? { ...source, videoTaskId: task.id, museReplyText: rawResult.museReplyText, museChatHistory: nextHistory } : {}),
                             },
                         };
                     }),
@@ -4526,7 +4566,11 @@ function InfiniteCanvasPage() {
                                       ...item,
                                       metadata: {
                                           ...item.metadata,
-                                          videos: (item.metadata?.videos || []).filter((v) => v.id !== newSlotId),
+                                          videos: item.metadata?.videos?.map((v) =>
+                                              v.id === newSlotId
+                                                  ? { ...v, status: NODE_STATUS_IDLE, progress: undefined, stageText: undefined, waitingThreadUrl: error.threadUrl, museThreadUrl: error.threadUrl, museAccountId: error.accountId }
+                                                  : v,
+                                          ),
                                           museThreadUrl: error.threadUrl || item.metadata?.museThreadUrl,
                                           museAccountId: error.accountId || item.metadata?.museAccountId,
                                           museReplyText: error.replyText,
@@ -4806,6 +4850,9 @@ function InfiniteCanvasPage() {
                             ...item.metadata,
                             videos,
                             primaryVideoId: nextPrimary?.id,
+                            videoTaskId: nextPrimary?.videoTaskId,
+                            museAccountId: nextPrimary?.museAccountId,
+                            museThreadUrl: nextPrimary?.museThreadUrl,
                             ...(nextPrimary?.content ? { content: nextPrimary.content, storageKey: nextPrimary.storageKey } : {}),
                         },
                     };
@@ -5436,7 +5483,8 @@ function InfiniteCanvasPage() {
                 </div>
 
                 <CanvasNodeHoverToolbar
-                    node={isNodeDragging || isNodeResizing || nodeImageSettingsOpen || Boolean(referencePickerNodeId) || expandedBatchNodeIds.has(toolbarNode?.id || "") ? null : toolbarNode}
+                    node={isNodeDragging || isNodeResizing || nodeImageSettingsOpen || Boolean(referencePickerNodeId) || (!expandedVideo && expandedBatchNodeIds.has(toolbarNode?.id || "")) ? null : toolbarNode}
+                    videoSlot={Boolean(toolbarVideo)}
                     viewport={viewport}
                     extraTools={toolbarNode ? buildNodeToolbarItems(toolbarNode) : undefined}
                     onKeep={keepNodeToolbar}
@@ -5472,10 +5520,18 @@ function InfiniteCanvasPage() {
                     onOpenMuseWindow={async (targetNode) => {
                         const hide = message.loading("正在打开本机 Muse 浏览器窗口...", 0);
                         try {
+                            const meta = targetNode.metadata;
+                            const batch = meta?.videos;
+                            const source = batch && batch.length > 1
+                                ? batch.find((v) => v.id === (meta.primaryVideoId || batch[0].id))
+                                : meta;
+                            if (targetNode.type === CanvasNodeType.Video && !source?.videoTaskId && (!source?.museAccountId || !source.museThreadUrl)) {
+                                throw new Error(source?.status === "loading" ? "正在创建该视频的 Muse 任务，请稍后再试" : "这张视频卡片没有保存对应的 Muse 对话");
+                            }
                             await openMuseInspectWindow(effectiveConfig, {
-                                taskId: targetNode.metadata?.videoTaskId,
-                                accountId: targetNode.metadata?.museAccountId,
-                                threadUrl: targetNode.metadata?.museThreadUrl,
+                                taskId: source?.museThreadUrl && source.museAccountId && source.status !== "loading" ? undefined : source?.videoTaskId,
+                                accountId: source?.museAccountId,
+                                threadUrl: source?.museThreadUrl,
                             });
                             hide();
                             message.success("已打开 Muse 窗口，可直接查看实时生成进度与对话");
@@ -5485,7 +5541,7 @@ function InfiniteCanvasPage() {
                         }
                     }}
                     onUpload={(node) => handleUploadRequest(node.id)}
-                    onDownload={downloadNodeImage}
+                    onDownload={toolbarVideo && toolbarRoot ? () => downloadBatchImage(toolbarRoot, toolbarVideo.id) : downloadNodeImage}
                     onSaveAsset={(node) => void saveNodeAsset(node)}
                     onMaskEdit={(node) => setMaskEditNodeId(node.id)}
                     onCrop={(node) => setCropNodeId(node.id)}
@@ -5493,7 +5549,7 @@ function InfiniteCanvasPage() {
                     onUpscale={(node) => setUpscaleNodeId(node.id)}
                     onSuperResolve={(node) => setSuperResolveNodeId(node.id)}
                     onAngle={(node) => setAngleNodeId(node.id)}
-                    onViewImage={handleNodeViewImage}
+                    onViewImage={(node) => handleNodeViewImage(node, toolbarVideo?.id)}
                     onReversePrompt={createImageReversePromptNodes}
                     onRetry={(node) => void handleRetryNode(node)}
                     onToggleFreeResize={(node) => toggleNodeFreeResize(node.id)}

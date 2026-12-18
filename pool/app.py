@@ -1789,8 +1789,10 @@ async def create_video(request: Request, _=Depends(auth)):
                 stage_text="已分配 Muse 账号，正在上传参考素材并发送生成指令...",
             )
         try:
-            def prog_cb(p, stage_text: str = ""):
+            def prog_cb(p, stage_text: str = "", thread_url: str = ""):
                 extra_fields = {"stage_text": stage_text} if stage_text else {}
+                if thread_url:
+                    extra_fields["thread_url"] = thread_url
                 store.update_task(task["id"], progress=p, **extra_fields)
             res, acc_id = _run_generation(prompt, "video", timeout, account_id=req.account_id or None,
                                           on_progress=prog_cb,
@@ -1801,7 +1803,7 @@ async def create_video(request: Request, _=Depends(auth)):
             store.update_task(task["id"], status="completed", progress=100, stage_text="", account=acc_id,
                               **timing.finish(),
                               url=vurl,
-                              thread_url=res.get("thread_url") or "",
+                              thread_url=res.get("thread_url") or task.get("thread_url") or "",
                               reply_text=res.get("reply_text") or "",
                               video={"url": vurl},
                               result={"url": vurl,
@@ -2985,11 +2987,13 @@ def inspect_muse_from_canvas(req: MuseInspectRequest, _=Depends(auth)):
     turl = (req.thread_url or "").strip()
     if req.task_id:
         t = store.get_task(req.task_id)
-        if t:
-            if not aid and t.get("account"):
-                aid = str(t.get("account"))
-            if not turl and t.get("thread_url"):
-                turl = str(t.get("thread_url"))
+        if not t:
+            raise HTTPException(404, "找不到这张卡片对应的任务")
+        aid = t.get("account") or ""
+        turl = t.get("thread_url") or ""
+        turl = turl.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+        if not aid or not re.fullmatch(r"https://muse\.ai/thread/(?!new$)[\w-]+", turl):
+            raise HTTPException(409, "该任务的 Muse 对话尚未就绪，请稍后再试")
     if not aid:
         enabled = [a for a in store.list_accounts() if a.get("enabled", True) and a.get("cookies")]
         if not enabled:

@@ -1313,6 +1313,7 @@ class MuseEngine:
         previous_state = None
         last_activity = t_start
         progress_sent = 0
+        reported_thread = ""
         resent = False
         while time.time() < deadline:
             if stop_event is not None and stop_event.is_set():
@@ -1443,7 +1444,14 @@ class MuseEngine:
                 if expect == "video" and elapsed > 150.0 and (has_stop or is_new_agent_reply or has_pending_card_now):
                     milestone = 75
                     stage_msg = "大规格视频正在云端收尾压制，完成后将自动回传文件..."
-                if milestone > progress_sent:
+                # 新对话地址可能在两次进度变化之间才出现，不能等到视频完成才上报。
+                href = (st.get("href") or "").split("?", 1)[0].split("#", 1)[0].rstrip("/")
+                if (expect == "video" and href != reported_thread
+                        and re.fullmatch(r"https://muse\.ai/thread/(?!new$)[\w-]+", href)):
+                    reported_thread = href
+                    self._emit_progress(on_progress, max(progress_sent, milestone), stage_msg, href)
+                    progress_sent = max(progress_sent, milestone)
+                elif milestone > progress_sent:
                     self._emit_progress(on_progress, milestone, stage_msg)
                     progress_sent = milestone
 
@@ -1474,6 +1482,8 @@ class MuseEngine:
                 else:
                     refusal_last, refusal_stable = refusal, 0
                 if refusal_stable >= 4 and elapsed > 8.0:
+                    if expect == "video" and not dom_opts and not self._is_muse_question_or_options(refusal):
+                        raise MuseModelRefusalError(f"Muse 拒绝生成：{refusal}")
                     meta = self._capture_thread_meta()
                     if meta.get("thread_url"):
                         full_reply = meta.get("reply_text") or refusal
@@ -1488,22 +1498,19 @@ class MuseEngine:
                 refusal_last, refusal_stable = "", 0
 
             has_new_att = (len(matching_atts) > 0) if is_followup else (len(atts) > base_att_cnt)
-            has_pending_video_card = expect == "video" and any(
-                (not is_followup or a.get("afterLastUser"))
-                and ("video" in (a.get("tid") or "").lower())
-                and ((a.get("vSrc") or a.get("src") or "") not in baseline_sources)
-                for a in atts
-            )
-            if is_new_agent_reply and cur_txt and not has_stop and not has_new_att and not has_pending_video_card:
-                # Media-status text can precede a real attachment; do not fail on it.
-                is_media_report = self._media_status_pending(cur_txt)
-                if not is_media_report:
+            if is_new_agent_reply and cur_txt and not has_stop and not has_new_att and not has_pending_card_now:
+                # 视频回执可能比附件早几分钟。文字稳定本身不能说明需要用户确认。
+                is_question = bool(dom_opts) or self._is_muse_question_or_options(cur_txt)
+                if expect == "video" and not allow_text_only:
+                    wait_for_media = not is_question or (not dom_opts and self._media_status_pending(cur_txt))
+                else:
+                    wait_for_media = self._media_status_pending(cur_txt)
+                if not wait_for_media:
                     if cur_txt == last_txt:
                         txt_stable += 1
                     else:
                         last_txt, txt_stable = cur_txt, 0
-                    is_question = bool(dom_opts) or self._is_muse_question_or_options(cur_txt)
-                    stable_limit = 5 if dom_opts else (8 if (allow_text_only or is_question) else (90 if expect == "video" else 45))
+                    stable_limit = 5 if dom_opts else (8 if (allow_text_only or is_question) else 45)
                     min_elapsed = 4.0 if dom_opts else (6.0 if (allow_text_only or is_question) else 20.0)
                     if txt_stable >= stable_limit and elapsed > min_elapsed:
                         merged_opts = dom_opts or self._extract_muse_options(cur_txt)
@@ -1539,9 +1546,17 @@ class MuseEngine:
         return None
 
     @staticmethod
-    def _emit_progress(on_progress, pct: int, stage_text: str = "") -> None:
+    def _emit_progress(on_progress, pct: int, stage_text: str = "", thread_url: str = "") -> None:
         if not on_progress:
             return
+        if thread_url:
+            try:
+                on_progress(pct, stage_text, thread_url=thread_url)
+                return
+            except TypeError:
+                pass
+            except Exception:
+                return
         try:
             on_progress(pct, stage_text)
         except TypeError:
@@ -1623,6 +1638,8 @@ class MuseEngine:
         if not text:
             return ""
         region_patterns = [
+            r"^(?:本次)?视频(?:生成|渲染|合成)(?:失败|未成功)(?:[，。！：,:!\s]|$)",
+            r"^(?:the\s+)?video\s+(?:generation|rendering)\s+failed\b",
             r"^(?:没生成成|视频没生成成功|视频未生成成功|视频生成失败)[^\n]{0,240}"
             r"(?:国家|地区|country|region)[^\n]{0,160}(?:不支持|不可用|无法|not available|unavailable|not supported)",
             r"^(?:could not|couldn't|cannot|can't|unable to)[^\n]{0,120}video[^\n]{0,160}"

@@ -484,6 +484,17 @@ export async function openMuseInspectWindow(
 ): Promise<{ ok: boolean; id?: string; url?: string }> {
     const selectedModel = (config.model || config.videoModel || config.imageModel || "muse-video").trim();
     const requestConfig = resolveModelRequestConfig(config, selectedModel);
+    // 旧版号池在缺少线程时会打开首页，先核对选中卡片的任务。
+    if (params.taskId) {
+        const response = await axios.get<ApiVideoResponse>(aiApiUrl(requestConfig, `/videos/${encodeURIComponent(params.taskId)}`), {
+            headers: aiHeaders(requestConfig), timeout: 10000,
+        });
+        const task = unwrapVideoResponse(response.data);
+        params = { taskId: params.taskId, accountId: task.account, threadUrl: task.thread_url };
+    }
+    if ((params.taskId || params.threadUrl) && (!params.accountId || !/^https:\/\/muse\.ai\/thread\/(?!new(?:[/?#]|$))[\w-]+\/?(?:[?#].*)?$/.test(params.threadUrl || ""))) {
+        throw new Error("这张卡片的 Muse 对话尚未就绪，请稍后再试");
+    }
     const res = await axios.post<{ ok: boolean; id?: string; url?: string }>(
         aiApiUrl(requestConfig, "/muse/inspect"),
         {

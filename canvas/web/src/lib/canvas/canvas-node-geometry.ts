@@ -1,5 +1,13 @@
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type ConnectionHandle, type ViewportTransform } from "@/types/canvas";
 
+export function expandedVideoOffset(node: CanvasNodeData, index: number) {
+    const count = node.metadata?.videos?.length || 1;
+    const columns = Math.min(count, 4);
+    const rows = Math.ceil(count / columns);
+    const slot = index >= (rows - 1) * columns ? index + 1 : index;
+    return { x: (slot % columns) * (node.width + 18), y: (Math.floor(slot / columns) - rows + 1) * (node.height + 18) };
+}
+
 export function nodeBounds(nodes: CanvasNodeData[]) {
     return nodes.reduce(
         (acc, node) => ({
