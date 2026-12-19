@@ -1597,7 +1597,7 @@ if (LANG === 'en') {
 /* ================= 基础 ================= */
 const $ = id => document.getElementById(id);
 const KEY_STORE = 'muse2api_key';
-let KEY = localStorage.getItem(KEY_STORE) || new URLSearchParams(location.search).get('key') || '';
+let KEY = new URLSearchParams(location.search).get('key') || localStorage.getItem(KEY_STORE) || '';
 $('key').value = KEY;
 $('dBase').textContent = location.origin + '/v1';
 
@@ -2070,18 +2070,27 @@ async function copyDiagnostics(){
 
 let _popupTimer = null;
 async function startPopupLogin(){
+  const button = $('btnPopupLogin');
+  if (button.disabled) return;
+  button.disabled = true;
+  const status = $('popupLoginStatus');
+  status.textContent = '正在打开登录窗口，请稍候…';
   const label = ($('popupLoginLabel')?.value || '').trim();
   try{
-    await api('/admin/accounts/popup_login/start', {method:'POST', body: JSON.stringify({label})});
-    $('btnPopupLogin').disabled = true;
+    await api('/admin/accounts/popup_login/start', {method:'POST', body: JSON.stringify({label}), signal:AbortSignal.timeout(45000)});
     $('btnPopupCancel').style.display = 'inline-block';
-    $('popupLoginStatus').textContent = '请在弹出的浏览器中登录 muse.ai，登录成功后会自动抓号入池…';
-    if (_popupTimer) clearInterval(_popupTimer);
-    _popupTimer = setInterval(async () => {
+    status.textContent = '正在连接登录窗口…';
+    let failures = 0;
+    const poll = async () => {
+      const current = _popupTimer;
       try{
-        const st = await api('/admin/accounts/popup_login/status');
+        const st = await api('/admin/accounts/popup_login/status', {signal:AbortSignal.timeout(15000)});
+        if (_popupTimer !== current) return;
+        if (st.status === 'connecting') throw new Error('无法连接登录窗口，请检查 Chrome 或 Edge 是否被拦截');
+        failures = 0;
+        if (st.status === 'waiting') status.textContent = '请在运行 Muse Studio 的电脑上登录 muse.ai。若未看到窗口，请按 Alt+Tab 切换。';
         if (st.status === 'done') {
-          clearInterval(_popupTimer); _popupTimer = null;
+          _popupTimer = null;
           $('btnPopupLogin').disabled = false;
           $('btnPopupCancel').style.display = 'none';
           $('popupLoginStatus').textContent = '';
@@ -2093,18 +2102,33 @@ async function startPopupLogin(){
           }
           await loadPool();
         } else if (st.status === 'closed' || st.status === 'idle') {
-          clearInterval(_popupTimer); _popupTimer = null;
+          _popupTimer = null;
           $('btnPopupLogin').disabled = false;
           $('btnPopupCancel').style.display = 'none';
           $('popupLoginStatus').textContent = '登录窗口已关闭';
         }
-      }catch(e){}
-    }, 1500);
-  }catch(e){ toast('启动登录窗口失败：' + e.message, 'bad'); }
+      }catch(e){
+        if (_popupTimer !== current) return;
+        if (++failures >= 3) {
+          _popupTimer = null;
+          button.disabled = false;
+          status.textContent = e.message + '。请重试或取消登录。';
+          return;
+        }
+        status.textContent = '正在重新连接登录窗口…';
+      }
+      if (_popupTimer === current) _popupTimer = setTimeout(poll, 1500);
+    };
+    _popupTimer = setTimeout(poll, 100);
+  }catch(e){
+    button.disabled = false;
+    status.textContent = e.name === 'TimeoutError' ? '打开登录窗口超时，请检查 Chrome 或 Edge 后重试。' : '启动登录窗口失败：' + e.message;
+    toast(status.textContent, 'bad');
+  }
 }
 
 async function cancelPopupLogin(){
-  if (_popupTimer) { clearInterval(_popupTimer); _popupTimer = null; }
+  if (_popupTimer) { clearTimeout(_popupTimer); _popupTimer = null; }
   await api('/admin/accounts/popup_login/cancel', {method:'POST'}).catch(() => {});
   $('btnPopupLogin').disabled = false;
   $('btnPopupCancel').style.display = 'none';

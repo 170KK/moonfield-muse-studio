@@ -36,10 +36,15 @@ def _env(key: str, default: str) -> str:
     return os.environ.get(key, default)
 
 
-def _detect_chromium() -> str:
+def _detect_chromium(exclude: str = "") -> str:
     """优先使用 MUSE2API_CHROMIUM；若未设置或路径不存在，则自动探测系统已安装的 Chromium/Chrome/Edge。"""
     configured = os.environ.get("MUSE2API_CHROMIUM", "").strip()
-    if configured and (os.path.isfile(configured) or shutil.which(configured)):
+
+    def available(path):
+        resolved = shutil.which(path) or path
+        return os.path.isfile(resolved) and os.path.normcase(resolved) != os.path.normcase(exclude)
+
+    if configured and available(configured):
         return configured
     local_app = os.environ.get("LOCALAPPDATA", "").strip()
     prog_files = os.environ.get("ProgramFiles", r"C:\Program Files").strip()
@@ -64,7 +69,7 @@ def _detect_chromium() -> str:
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     ]
     for c in candidates:
-        if c and (os.path.isfile(c) or shutil.which(c)):
+        if c and available(c):
             return c
     if os.name == "nt":
         try:
@@ -74,13 +79,13 @@ def _detect_chromium() -> str:
                     try:
                         with winreg.OpenKey(root, rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}") as key:
                             val, _ = winreg.QueryValueEx(key, "")
-                            if val and os.path.isfile(val):
+                            if val and available(val):
                                 return val
                     except OSError:
                         pass
         except Exception:
             pass
-    return configured or "chromium"
+    return "" if exclude else configured or "chromium"
 
 
 @dataclass

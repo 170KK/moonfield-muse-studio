@@ -37,6 +37,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -2641,10 +2642,12 @@ def _close_cdp_browser(port: int):
     try:
         import requests as _req
         from cdp import CDP
-        ver = _req.get(f"http://127.0.0.1:{int(port)}/json/version", timeout=0.8).json()
+        with _req.Session() as session:
+            session.trust_env = False
+            ver = session.get(f"http://127.0.0.1:{int(port)}/json/version", timeout=0.8).json()
         ws = ver.get("webSocketDebuggerUrl")
         if ws:
-            cdp = CDP(ws)
+            cdp = CDP(ws, timeout=2)
             try:
                 cdp.send("Browser.close")
             finally:
@@ -2714,7 +2717,7 @@ def _spawn_desktop_chrome(args: list[str], debug_port: int = 0):
                         break
                     time.sleep(0.12)
                 if proc.poll() is None:
-                    return proc
+                    proc.terminate()
             else:
                 time.sleep(0.3)
                 if proc.poll() is None:
@@ -3378,18 +3381,9 @@ def export_diagnostics(_=Depends(auth)):
 @app.post("/admin/accounts/popup_login/start")
 def popup_login_start(payload: dict = Body(default={}), _=Depends(auth)):
     _close_popup_login()
-    import subprocess
     import socket
-    profile_dir = os.path.join(CFG.data_dir, f"popup-login-{int(time.time())}")
-    os.makedirs(profile_dir, exist_ok=True)
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        debug_port = s.getsockname()[1]
     browser_exe = _resolve_visible_browser()
     args = [
-        browser_exe,
-        f"--user-data-dir={profile_dir}",
-        f"--remote-debugging-port={debug_port}",
         "--new-window",
         "--window-size=1120,820",
         "--no-first-run",
@@ -3400,8 +3394,25 @@ def popup_login_start(payload: dict = Body(default={}), _=Depends(auth)):
     net = _load_net_settings()
     if net.get("global_proxy"):
         args.insert(-1, f"--proxy-server={net['global_proxy']}")
-    proc = _spawn_desktop_chrome(args, debug_port=debug_port)
-    _POPUP_LOGIN_STATE.update({"proc": proc, "port": debug_port, "profile": profile_dir, "label": str(payload.get("label") or "").strip(), "done": False, "ts": time.time()})
+
+    def launch(exe):
+        # 首选浏览器可能延迟启动，备用浏览器必须使用不同的目录和端口。
+        profile = os.path.join(CFG.data_dir, f"popup-login-{uuid.uuid4().hex[:12]}")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        cmd = [exe, f"--user-data-dir={profile}", f"--remote-debugging-port={port}", *args]
+        return _spawn_desktop_chrome(cmd, debug_port=port), port, profile
+
+    try:
+        proc, debug_port, profile_dir = launch(browser_exe)
+    except HTTPException:
+        from config import _detect_chromium
+        other = _detect_chromium(exclude=shutil.which(browser_exe) or browser_exe)
+        if not other:
+            raise
+        proc, debug_port, profile_dir = launch(other)
+    _POPUP_LOGIN_STATE.update({"proc": proc, "port": debug_port, "profile": profile_dir, "label": str(payload.get("label") or "").strip(), "done": False, "ts": time.time(), "focused": False})
     return {"ok": True, "port": debug_port}
 
 
@@ -3418,14 +3429,20 @@ def popup_login_status(_=Depends(auth)):
     if proc is None and (time.time() - ts > 4.0) and not _is_cdp_port_alive(port):
         _close_popup_login()
         return {"status": "closed"}
+    cdp = None
     try:
         import requests as _req
         from cdp import CDP
-        tabs = _req.get(f"http://127.0.0.1:{port}/json/list", timeout=1, proxies={"http": None, "https": None}).json()
+        with _req.Session() as session:
+            session.trust_env = False
+            tabs = session.get(f"http://127.0.0.1:{port}/json/list", timeout=1).json()
         page_tab = next((t for t in tabs if t.get("type") == "page" and "muse.ai" in (t.get("url") or "") and t.get("webSocketDebuggerUrl")), None) or next((t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")), None)
         if not page_tab:
-            return {"status": "waiting"}
+            return {"status": "connecting"}
         cdp = CDP(page_tab["webSocketDebuggerUrl"], timeout=6.0)
+        if not _POPUP_LOGIN_STATE.get("focused"):
+            cdp.send("Page.bringToFront")
+            _POPUP_LOGIN_STATE["focused"] = True
         res = cdp.send("Network.getAllCookies")
         raw_cookies = [c for c in ((res.get("result") or {}).get("cookies") or []) if "muse.ai" in (c.get("domain") or "")]
         cookies = {c["name"]: c["value"] for c in raw_cookies if c.get("name") and c.get("value") and c["name"] != "hatch_native_auth_temp"}
@@ -3434,7 +3451,6 @@ def popup_login_status(_=Depends(auth)):
         # 只要拿到正式 hatch_sess（且已完成跳转拿到 hatch_vml/hatch_gw 或不再处于临时登录态），立即走轻量 /api/session 校验，无需干等 20MB 前端聊天框渲染
         has_real_session = bool(cookies.get("hatch_sess")) and (bool(cookies.get("hatch_vml") or cookies.get("hatch_gw")) or not has_temp_auth)
         if not has_real_session:
-            cdp.close()
             return {"status": "waiting"}
         probe = _probe_cookies_identity(cookies, exp)
         logged_in_dom = False
@@ -3448,7 +3464,6 @@ def popup_login_status(_=Depends(auth)):
             except Exception:
                 logged_in_dom = False
             if not logged_in_dom:
-                cdp.close()
                 return {"status": "waiting"}
         label = _POPUP_LOGIN_STATE.get("label") or ""
         email, workspace_id = "", ""
@@ -3464,6 +3479,7 @@ def popup_login_status(_=Depends(auth)):
         except Exception:
             pass
         cdp.close()
+        cdp = None
         final_cookies = probe.get("cookies") or cookies
         final_exp = probe.get("cookies_exp") or exp or None
         acc, is_merged = store.upsert_account(
@@ -3479,7 +3495,10 @@ def popup_login_status(_=Depends(auth)):
         _close_popup_login()
         return {"status": "done", "id": acc["id"], "label": acc.get("label"), "merged": is_merged}
     except Exception:
-        return {"status": "waiting"}
+        return {"status": "connecting"}
+    finally:
+        if cdp is not None:
+            cdp.close()
 
 
 @app.post("/admin/accounts/popup_login/cancel")
