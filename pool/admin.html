@@ -376,7 +376,7 @@
     <div class="grid-2">
       <div class="card" style="border-color:rgba(16,185,129,.4)">
         <h3>➕ 添加 Muse 账号 <span class="tag">推荐 · 弹窗免复制</span></h3>
-        <div class="hint">点击按钮直接弹出登录窗口，登录 muse.ai 后自动抓取 Cookie 并入池，无需手动 F12 复制。</div>
+        <div class="hint">登录后请勿手动关窗。号池验证通过并保存账号后，窗口会自动关闭。</div>
         <div class="row">
           <div>
             <label>账号昵称（可选）</label>
@@ -386,7 +386,7 @@
         <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <button class="primary-lg" id="btnPopupLogin" onclick="startPopupLogin()">➕ 弹出登录窗口添加账号</button>
           <button class="ghost mini" id="btnPopupCancel" style="display:none" onclick="cancelPopupLogin()">取消登录</button>
-          <span id="popupLoginStatus" class="hint" style="margin:0"></span>
+          <span id="popupLoginStatus" role="status" class="hint" style="margin:0;font-weight:600"></span>
         </div>
         <details style="margin-top:14px;padding-top:12px;border-top:1px dashed var(--line)">
           <summary style="cursor:pointer;font-weight:600;font-size:12.5px;color:var(--muted);list-style:none;display:flex;align-items:center;gap:8px">
@@ -1910,6 +1910,7 @@ async function loadPool(){
     }
 
     const inspBar = $('inspectBanner');
+    if (d.login_active && !_popupTimer && !$('btnPopupLogin').disabled) watchPopupLogin();
     if (inspBar){
       if (d.inspecting){
         $('inspectBannerText').innerHTML = `<span class="badge warn" style="margin-right:6px">${esc(d.inspecting)}</span> 正在本机打开查看窗口。看完请点击右侧按钮关闭，关窗后自动清理临时配置。`;
@@ -2000,8 +2001,9 @@ async function loadPool(){
 async function inspectAcc(id){
   toast('正在启动本机浏览器打开该账号的 muse.ai 页面…');
   try{
-    await api(`/admin/accounts/${id}/inspect`, {method:'POST'});
-    toast('已在本机打开查看窗口，看完后可点「关闭查看窗口」', 'ok');
+    const result = await api(`/admin/accounts/${id}/inspect`, {method:'POST'});
+    if (result.relogin) watchPopupLogin();
+    toast(result.relogin ? '请登录原 Muse 账号，验证通过后窗口会自动关闭并恢复原卡。' : '已在本机打开查看窗口，看完后可点「关闭查看窗口」', 'ok');
     loadPool();
   }catch(e){ toast('打开查看失败：' + e.message, 'bad'); }
 }
@@ -2069,70 +2071,66 @@ async function copyDiagnostics(){
 }
 
 let _popupTimer = null;
-async function startPopupLogin(){
-  const button = $('btnPopupLogin');
-  if (button.disabled) return;
-  button.disabled = true;
+function finishPopup(message, success=false){
+  clearTimeout(_popupTimer);
+  _popupTimer = null;
+  $('btnPopupLogin').disabled = false;
+  $('btnPopupCancel').style.display = 'none';
+  $('popupLoginStatus').textContent = message;
+  toast(message, success ? 'ok' : 'warn');
+}
+
+function watchPopupLogin(){
+  if (_popupTimer) return;
+  $('btnPopupLogin').disabled = true;
+  $('btnPopupCancel').style.display = 'inline-block';
   const status = $('popupLoginStatus');
-  status.textContent = '正在打开登录窗口，请稍候…';
+  const waiting = '请在弹窗中登录。登录后请勿关窗，验证成功后会自动关闭。';
+  status.textContent = waiting;
+  const poll = async () => {
+    const current = _popupTimer;
+    try {
+      const st = await api('/admin/accounts/popup_login/status', {signal:AbortSignal.timeout(5000)});
+      if (current !== _popupTimer) return;
+      if (st.status === 'done') {
+        $('popupLoginLabel').value = '';
+        finishPopup(st.merged ? '验证成功，原账号已更新。' : '验证成功，账号已加入号池。', true);
+        loadPool();
+        return;
+      }
+      if (st.status === 'mismatch' || st.status === 'closed' || st.status === 'idle') {
+        finishPopup(st.status === 'mismatch' ? '登录账号不匹配，原账号未更改。' : '窗口已关闭，未完成验证，请重新登录。');
+        loadPool();
+        return;
+      }
+      status.textContent = st.error ? '暂未验证通过，正在重试。请勿关窗。'
+        : st.status === 'verifying' ? '正在验证账号，请勿关窗，成功后自动关闭。' : waiting;
+    } catch(e) {
+      if (current !== _popupTimer) return;
+      status.textContent = '暂时无法连接号池，正在重试，请勿关窗。';
+    }
+    _popupTimer = setTimeout(poll, 700);
+  };
+  _popupTimer = setTimeout(poll, 100);
+}
+
+async function startPopupLogin(){
+  if ($('btnPopupLogin').disabled) return;
+  $('btnPopupLogin').disabled = true;
+  $('popupLoginStatus').textContent = '正在打开登录窗口…';
   const label = ($('popupLoginLabel')?.value || '').trim();
   try{
-    await api('/admin/accounts/popup_login/start', {method:'POST', body: JSON.stringify({label}), signal:AbortSignal.timeout(45000)});
-    $('btnPopupCancel').style.display = 'inline-block';
-    status.textContent = '正在连接登录窗口…';
-    let failures = 0;
-    const poll = async () => {
-      const current = _popupTimer;
-      try{
-        const st = await api('/admin/accounts/popup_login/status', {signal:AbortSignal.timeout(15000)});
-        if (_popupTimer !== current) return;
-        if (st.status === 'connecting') throw new Error('无法连接登录窗口，请检查 Chrome 或 Edge 是否被拦截');
-        failures = 0;
-        if (st.status === 'waiting') status.textContent = '请在运行 Muse Studio 的电脑上登录 muse.ai。若未看到窗口，请按 Alt+Tab 切换。';
-        if (st.status === 'done') {
-          _popupTimer = null;
-          $('btnPopupLogin').disabled = false;
-          $('btnPopupCancel').style.display = 'none';
-          $('popupLoginStatus').textContent = '';
-          $('popupLoginLabel').value = '';
-          if (st.merged) {
-            toast(`🔄 检测到已有相同账号「${st.label || st.id}」，已自动原地刷新 Cookie 并恢复可用（未重复新建）`, 'ok');
-          } else {
-            toast(`✅ 已自动捕获并新增账号：${st.label || st.id}`, 'ok');
-          }
-          await loadPool();
-        } else if (st.status === 'closed' || st.status === 'idle') {
-          _popupTimer = null;
-          $('btnPopupLogin').disabled = false;
-          $('btnPopupCancel').style.display = 'none';
-          $('popupLoginStatus').textContent = '登录窗口已关闭';
-        }
-      }catch(e){
-        if (_popupTimer !== current) return;
-        if (++failures >= 3) {
-          _popupTimer = null;
-          button.disabled = false;
-          status.textContent = e.message + '。请重试或取消登录。';
-          return;
-        }
-        status.textContent = '正在重新连接登录窗口…';
-      }
-      if (_popupTimer === current) _popupTimer = setTimeout(poll, 1500);
-    };
-    _popupTimer = setTimeout(poll, 100);
-  }catch(e){
-    button.disabled = false;
-    status.textContent = e.name === 'TimeoutError' ? '打开登录窗口超时，请检查 Chrome 或 Edge 后重试。' : '启动登录窗口失败：' + e.message;
-    toast(status.textContent, 'bad');
-  }
+    await api('/admin/accounts/popup_login/start', {method:'POST', body:JSON.stringify({label}), signal:AbortSignal.timeout(45000)});
+    watchPopupLogin();
+  }catch(e){ finishPopup('启动登录窗口失败：' + e.message); }
 }
 
 async function cancelPopupLogin(){
-  if (_popupTimer) { clearTimeout(_popupTimer); _popupTimer = null; }
-  await api('/admin/accounts/popup_login/cancel', {method:'POST'}).catch(() => {});
-  $('btnPopupLogin').disabled = false;
-  $('btnPopupCancel').style.display = 'none';
-  $('popupLoginStatus').textContent = '';
+  const current = _popupTimer;
+  try {
+    const result = await api('/admin/accounts/popup_login/cancel', {method:'POST'});
+    if (_popupTimer === current && result.status !== 'done') finishPopup('已取消登录。');
+  } catch(e){ toast('取消失败：' + e.message, 'bad'); }
 }
 
 async function readProfile(id){

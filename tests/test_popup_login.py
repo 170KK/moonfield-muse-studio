@@ -26,7 +26,7 @@ class PopupLoginTest(unittest.TestCase):
 
     def test_fallback_has_own_profile(self):
         app = self.app
-        with patch.object(app, "_resolve_visible_browser", return_value="first.exe"), \
+        with patch("threading.Thread"), patch.object(app, "_resolve_visible_browser", return_value="first.exe"), \
                 patch("config._detect_chromium", return_value="second.exe"), \
                 patch.object(app, "_load_net_settings", return_value={}), \
                 patch.object(app, "_spawn_desktop_chrome", side_effect=[app.HTTPException(500), None]) as spawn:
@@ -38,7 +38,7 @@ class PopupLoginTest(unittest.TestCase):
     def test_disconnected_is_not_waiting_for_user(self):
         self.app._POPUP_LOGIN_STATE.update(port=1234, ts=self.app.time.time())
         with patch("requests.Session.get", side_effect=ConnectionError):
-            self.assertEqual(self.app.popup_login_status()["status"], "connecting")
+            self.assertTrue(self.app._poll_popup_login()["error"])
 
 
 if __name__ == "__main__":

@@ -2811,7 +2811,10 @@ def list_accounts(_=Depends(auth)):
         a["today_image_ok"] = i_ok
         a["today_image_fail"] = i_fail
         a["today_rate"] = f"{round((v_ok + i_ok) * 100 / today_total)}%" if today_total > 0 else "—"
-    return {"accounts": accounts, "stats": store.stats(), "inspecting": _INSPECT_STATE.get("aid")}
+        if a["id"] == _POPUP_LOGIN_STATE.get("target"):
+            a["note"] = _POPUP_LOGIN_STATE.get("message") or "请在新窗口登录原 Muse 账号，验证通过后自动恢复。"
+    return {"accounts": accounts, "stats": store.stats(), "inspecting": _INSPECT_STATE.get("aid"),
+            "relogin": _POPUP_LOGIN_STATE.get("target"), "login_active": bool(_POPUP_LOGIN_STATE.get("port"))}
 
 
 def _backfill_missing_account_vm_ids() -> None:
@@ -2840,7 +2843,6 @@ def _backfill_missing_account_vm_ids() -> None:
 
 def _probe_cookies_identity(cookies: dict, cookies_exp: dict | None = None, proxy: dict | None = None) -> dict:
     """轻量调用 /api/session 校验新导入/登录 Cookie 并提取唯一 vm_id 与轮换后的正式 Cookie。"""
-    _backfill_missing_account_vm_ids()
     eff_proxy = proxy
     if not eff_proxy:
         net = _load_net_settings()
@@ -2854,6 +2856,10 @@ def _probe_cookies_identity(cookies: dict, cookies_exp: dict | None = None, prox
             wake_vm=False,
             **({"proxy": eff_proxy} if eff_proxy else {}),
         )
+        # 已命中原卡时，不再串行校验其他历史账号。
+        vm_ids = {info.get("vm_id"), info.get("replaced_vm_id")} - {None, ""}
+        if not any(a.get("vm_id") in vm_ids for a in store.accounts):
+            _backfill_missing_account_vm_ids()
         return {
             "ok": bool(info.get("ok")),
             "vm_id": info.get("vm_id") or "",
@@ -2974,6 +2980,13 @@ def _open_inspect_window(aid: str, target_url: str | None = None):
 
 @app.post("/admin/accounts/{aid}/inspect")
 def inspect_account(aid: str, _=Depends(auth)):
+    acc = store.get_account(aid)
+    if acc and acc.get("ok") is False and acc.get("vm_id"):
+        with _POPUP_LOCK:
+            if _POPUP_LOGIN_STATE.get("port"):
+                raise HTTPException(409, "已有登录窗口，请先完成或取消该次登录。")
+            _start_popup_login({}, acc)
+        return {"ok": True, "id": aid, "relogin": True}
     return _open_inspect_window(aid)
 
 
@@ -3170,6 +3183,8 @@ def del_account(aid: str, _=Depends(auth)):
 @app.post("/admin/accounts/{aid}/test")
 async def test_account(aid: str, _=Depends(auth)):
     """真实打开 muse.ai 验证该账号 cookie 是否仍可登录。"""
+    if _POPUP_LOGIN_STATE.get("target") == aid:
+        return {"ok": False, "message": "正在等待原账号登录验证，无需重复测试。"}
     acc = store.get_account(aid)
     if not acc:
         raise HTTPException(404, "账号不存在")
@@ -3245,6 +3260,7 @@ def update_cookies(aid: str, payload: dict = Body(...), _=Depends(auth)):
 _NET_SETTINGS_FILE = os.path.join(CFG.data_dir, "network_settings.json")
 _EXIT_IP_CACHE: dict = {"data": None, "ts": 0.0}
 _POPUP_LOGIN_STATE: dict = {"proc": None, "port": 0, "profile": "", "label": "", "done": False}
+_POPUP_LOCK = threading.Lock()
 
 
 def _load_net_settings() -> dict:
@@ -3290,6 +3306,8 @@ def _save_net_settings(data: dict) -> dict:
 
 def _close_popup_login():
     import shutil
+    _POPUP_LOGIN_STATE.pop("target", None)
+    _POPUP_LOGIN_STATE.pop("message", None)
     proc = _POPUP_LOGIN_STATE.get("proc")
     port = int(_POPUP_LOGIN_STATE.get("port") or 0)
     if port:
@@ -3380,6 +3398,13 @@ def export_diagnostics(_=Depends(auth)):
 
 @app.post("/admin/accounts/popup_login/start")
 def popup_login_start(payload: dict = Body(default={}), _=Depends(auth)):
+    with _POPUP_LOCK:
+        if _POPUP_LOGIN_STATE.get("port"):
+            raise HTTPException(409, "已有登录窗口，请先完成或取消该次登录。")
+        return _start_popup_login(payload)
+
+
+def _start_popup_login(payload, account=None):
     _close_popup_login()
     import socket
     browser_exe = _resolve_visible_browser()
@@ -3392,8 +3417,9 @@ def popup_login_start(payload: dict = Body(default={}), _=Depends(auth)):
         "https://muse.ai/",
     ]
     net = _load_net_settings()
-    if net.get("global_proxy"):
-        args.insert(-1, f"--proxy-server={net['global_proxy']}")
+    server = ((account or {}).get("proxy") or {}).get("server") or net.get("global_proxy")
+    if server:
+        args.insert(-1, f"--proxy-server={server}")
 
     def launch(exe):
         # 首选浏览器可能延迟启动，备用浏览器必须使用不同的目录和端口。
@@ -3412,12 +3438,69 @@ def popup_login_start(payload: dict = Body(default={}), _=Depends(auth)):
         if not other:
             raise
         proc, debug_port, profile_dir = launch(other)
+    if account:
+        _POPUP_LOGIN_STATE["target"] = account["id"]
     _POPUP_LOGIN_STATE.update({"proc": proc, "port": debug_port, "profile": profile_dir, "label": str(payload.get("label") or "").strip(), "done": False, "ts": time.time(), "focused": False})
+    _POPUP_LOGIN_STATE["result"] = {"status": "waiting"}
+    threading.Thread(target=_watch_popup_login, args=(profile_dir,), daemon=True).start()
     return {"ok": True, "port": debug_port}
 
 
 @app.get("/admin/accounts/popup_login/status")
 def popup_login_status(_=Depends(auth)):
+    return _POPUP_LOGIN_STATE.get("result", {"status": "idle"})
+
+
+def _watch_popup_login(profile):
+    # 检测由号池驱动，切换标签页、网页定时器被节流都不影响验证。
+    while True:
+        with _POPUP_LOCK:
+            if _POPUP_LOGIN_STATE.get("profile") != profile:
+                return
+            result = _poll_popup_login()
+            _POPUP_LOGIN_STATE["result"] = result
+            if result["status"] != "waiting":
+                return
+            if result.get("error"):
+                _POPUP_LOGIN_STATE["message"] = "尚未通过 Muse 会话验证，正在重试。请确认登录完成或取消后重试。"
+        time.sleep(3 if result.get("error") else 0.6)
+
+
+def _restore_account(aid, account, probe):
+    if not probe.get("ok") or not probe.get("vm_id") or not probe.get("cookies"):
+        return "waiting"
+    original = account.get("vm_id")
+    if not original or original not in (probe["vm_id"], probe.get("replaced_vm_id")):
+        store.update_account(aid, note="登录账号与原账号不符，未替换。请点打开查看，登录原账号。")
+        return "mismatch"
+    now = int(time.time())
+    store.update_account(aid, cookies=probe["cookies"], cookies_exp=probe.get("cookies_exp") or {},
+                         vm_id=probe["vm_id"], ok=True, expiry_anchor=now, synced_at=now,
+                         checked_at=now, note="重新登录验证通过，会话已更新")
+    return "done"
+
+
+def _login_notice(cdp, text):
+    """只在 Muse 页面显示本机工作台提示，不接收点击或键盘输入。"""
+    try:
+        cdp.js("""(() => {
+            if (location.origin !== 'https://muse.ai' || !document.body) return;
+            let bar = document.getElementById('muse-studio-login-notice');
+            if (!bar) {
+                bar = document.createElement('div');
+                bar.id = 'muse-studio-login-notice';
+                bar.setAttribute('role','status');
+                bar.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:2147483647;pointer-events:none;max-width:90vw;width:max-content;padding:9px 16px;background:#19243b;color:#fff;border:1px solid #f9bc55;border-radius:12px;font:600 14px/1.5 system-ui;text-align:center;box-shadow:0 4px 16px #0003';
+                document.body.append(bar);
+            }
+            const message = 'Muse Studio · ' + """ + json.dumps(text) + """;
+            if (bar.textContent !== message) bar.textContent = message;
+        })()""", timeout=1)
+    except Exception:
+        pass  # 登录跳转时页面可能正在替换
+
+
+def _poll_popup_login():
     proc = _POPUP_LOGIN_STATE.get("proc")
     port = int(_POPUP_LOGIN_STATE.get("port") or 0)
     ts = float(_POPUP_LOGIN_STATE.get("ts") or 0.0)
@@ -3438,7 +3521,7 @@ def popup_login_status(_=Depends(auth)):
             tabs = session.get(f"http://127.0.0.1:{port}/json/list", timeout=1).json()
         page_tab = next((t for t in tabs if t.get("type") == "page" and "muse.ai" in (t.get("url") or "") and t.get("webSocketDebuggerUrl")), None) or next((t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")), None)
         if not page_tab:
-            return {"status": "connecting"}
+            return {"status": "waiting", "error": True}
         cdp = CDP(page_tab["webSocketDebuggerUrl"], timeout=6.0)
         if not _POPUP_LOGIN_STATE.get("focused"):
             cdp.send("Page.bringToFront")
@@ -3451,20 +3534,24 @@ def popup_login_status(_=Depends(auth)):
         # 只要拿到正式 hatch_sess（且已完成跳转拿到 hatch_vml/hatch_gw 或不再处于临时登录态），立即走轻量 /api/session 校验，无需干等 20MB 前端聊天框渲染
         has_real_session = bool(cookies.get("hatch_sess")) and (bool(cookies.get("hatch_vml") or cookies.get("hatch_gw")) or not has_temp_auth)
         if not has_real_session:
+            _login_notice(cdp, "登录后请勿关窗，验证成功后窗口会自动关闭")
             return {"status": "waiting"}
+        _POPUP_LOGIN_STATE["result"] = {"status": "verifying"}
+        _login_notice(cdp, "正在验证账号，请勿关窗，验证成功后自动关闭")
+        target = _POPUP_LOGIN_STATE.get("target")
+        if target:
+            cdp.close()
+            cdp = None
+            with _account_operation(target) as account:
+                probe = engine.renew_session_http(cookies, exp, wake_vm=False, proxy=_account_proxy(account))
+                status = _restore_account(target, account, probe)
+            if status != "waiting":
+                _close_popup_login()
+            return {"status": status, "error": status == "waiting", "merged": status == "done", "id": target}
         probe = _probe_cookies_identity(cookies, exp)
-        logged_in_dom = False
-        if not probe.get("ok"):
-            try:
-                logged_in_dom = bool(cdp.js("""(() => {
-                    const txt = document.body ? document.body.innerText : '';
-                    if (/登录或创建账户|Log in or sign up/i.test(txt)) return false;
-                    return Boolean(document.querySelector('textarea, [contenteditable="true"]'));
-                })()"""))
-            except Exception:
-                logged_in_dom = False
-            if not logged_in_dom:
-                return {"status": "waiting"}
+        if not probe.get("ok") or not probe.get("vm_id"):
+            _login_notice(cdp, "尚未验证通过，正在重试。请勿关窗，可在号池取消")
+            return {"status": "waiting", "error": True}
         label = _POPUP_LOGIN_STATE.get("label") or ""
         email, workspace_id = "", ""
         try:
@@ -3495,7 +3582,7 @@ def popup_login_status(_=Depends(auth)):
         _close_popup_login()
         return {"status": "done", "id": acc["id"], "label": acc.get("label"), "merged": is_merged}
     except Exception:
-        return {"status": "connecting"}
+        return {"status": "waiting", "error": True}
     finally:
         if cdp is not None:
             cdp.close()
@@ -3503,7 +3590,11 @@ def popup_login_status(_=Depends(auth)):
 
 @app.post("/admin/accounts/popup_login/cancel")
 def popup_login_cancel(_=Depends(auth)):
-    _close_popup_login()
+    with _POPUP_LOCK:
+        if not _POPUP_LOGIN_STATE.get("port"):
+            return popup_login_status()
+        _close_popup_login()
+        _POPUP_LOGIN_STATE["result"] = {"status": "closed"}
     return {"ok": True}
 
 
