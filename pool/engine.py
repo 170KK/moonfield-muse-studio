@@ -349,14 +349,45 @@ def _incremental_delta(sent: str, cur: str) -> str:
     return ""
 
 
+def _windows_browser_job(proc):
+    """只有号池持有这个匿名作业的句柄，进程异常退出也会清理专用 Chrome。"""
+    import ctypes as ct
+    from ctypes.wintypes import DWORD, HANDLE
+
+    class ExtendedLimitInfo(ct.Structure):
+        _fields_ = [
+            ("time_limits", ct.c_int64 * 2), ("flags", DWORD),
+            ("working_set", ct.c_size_t * 2), ("active_limit", DWORD),
+            ("affinity", ct.c_size_t), ("priority", DWORD), ("scheduling", DWORD),
+            ("io_counters", ct.c_uint64 * 6), ("memory_limits", ct.c_size_t * 4),
+        ]
+
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = HANDLE
+    handle = kernel.CreateJobObjectW(None, None)
+    if not handle:
+        raise ct.WinError(ct.get_last_error())
+    job = subprocess.Handle(handle)
+    limits = ExtendedLimitInfo()
+    limits.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not (kernel.SetInformationJobObject(HANDLE(job), 9, ct.byref(limits), ct.sizeof(limits))
+            and kernel.AssignProcessToJobObject(HANDLE(job), HANDLE(proc._handle))):
+        error = ct.WinError(ct.get_last_error())
+        job.Close()
+        raise error
+    return job
+
+
 class MuseEngine:
     def __init__(self, cfg):
         self.cfg = cfg
         self.proc: subprocess.Popen | None = None
+        self._browser_job = None
         self.browser: CDP | None = None
         self._local = threading.local()
         self._start_lock = threading.Lock()
         self._active_contexts: set[str] = set()
+        self._idle_chat_contexts = {}
         self._contexts_lock = threading.Lock()
         self._proxy_relays: set[HTTPProxyRelay] = set()
         self._download_dirs: set[str] = set()
@@ -413,15 +444,23 @@ class MuseEngine:
                 "--disable-quic",
                 "--disable-dev-shm-usage", "--disable-background-networking",
                 "--no-first-run", "--no-default-browser-check",
-                "--autoplay-policy=no-user-gesture-required",
+                "--mute-audio",
                 "--window-size=1440,2400",
                 f"--remote-debugging-port={self.cfg.cdp_port}",
                 "--remote-allow-origins=*",
                 f"--user-data-dir={self.cfg.profile_dir}",
                 "about:blank",
             ]
-            # 尝试复用已有健康 CDP
-            if not self.proc:
+            # Windows 只管理本实例创建的进程，不能接管其他程序或旧版未静音的浏览器。
+            if self._browser_job is not None:
+                self._browser_job.Close()
+                self._browser_job = None
+            if os.name == "nt":
+                with socket.socket() as check:
+                    check.settimeout(0.3)
+                    if check.connect_ex(("127.0.0.1", self.cfg.cdp_port)) == 0:
+                        raise MuseGenerationError(f"生成浏览器端口 {self.cfg.cdp_port} 已占用，未接管其他浏览器")
+            elif not self.proc:
                 try:
                     v = http_json(self._debug_url(), timeout=1)
                     if v and "webSocketDebuggerUrl" in v:
@@ -444,8 +483,18 @@ class MuseEngine:
             cwd_dir = self.cfg.home_dir if (self.cfg.home_dir and os.path.isdir(self.cfg.home_dir)) else None
             self.proc = subprocess.Popen(args, stdout=self._log, stderr=subprocess.STDOUT,
                                          env=env, cwd=cwd_dir)
+            if os.name == "nt":
+                try:
+                    self._browser_job = _windows_browser_job(self.proc)
+                except OSError as exc:
+                    self.proc.terminate()
+                    self.proc.wait(timeout=5)
+                    self.proc = None
+                    raise MuseGenerationError(f"无法绑定生成浏览器的退出清理：{exc}") from exc
             last = None
             for _ in range(90):
+                if self.proc.poll() is not None:
+                    raise MuseGenerationError("生成浏览器在启动期间退出")
                 try:
                     v = http_json(self._debug_url(), timeout=2)
                     self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
@@ -466,6 +515,7 @@ class MuseEngine:
                         except Exception:
                             pass
                     self._active_contexts.clear()
+                    self._idle_chat_contexts.clear()
                 try:
                     self.browser.close()
                 except Exception:
@@ -478,6 +528,9 @@ class MuseEngine:
                 except Exception:  # noqa: BLE001
                     self.proc.kill()
             self.proc = None
+            if self._browser_job is not None:
+                self._browser_job.Close()
+                self._browser_job = None
             with self._contexts_lock:
                 relays = list(self._proxy_relays)
                 self._proxy_relays.clear()
@@ -762,16 +815,16 @@ class MuseEngine:
         while time.time() < deadline:
             try:
                 st = page.js("""(function(){
-                    if (document.readyState !== 'complete') return 'loading';
                     if (!document.querySelector('textarea')) return 'no-ta';
                     var h = document.querySelector('[data-hatch-shell-hydration-state]');
                     if (h && h.getAttribute('data-hatch-shell-hydration-state') !== 'hydrated') return 'hydrating';
+                    if ((!h || (!ALLOW_HYDRATED_CHAT && location.pathname !== '/thread/new')) && document.readyState !== 'complete') return 'loading';
                     var b = document.body ? (document.body.innerText || '') : '';
                     if (b.indexOf('Connecting...') !== -1) return 'connecting';
                     // Empty composers may not render Send until text has been entered.
                     if (document.querySelector('textarea').disabled) return 'input-disabled';
                     return 'ready';
-                })()""")
+                })()""".replace("ALLOW_HYDRATED_CHAT", json.dumps(bool(getattr(self._ensure_local(), "chat_completion", False)))))
                 if st == "ready":
                     return True
             except Exception:
@@ -911,6 +964,53 @@ class MuseEngine:
 
     def close_current_page(self):
         """显式释放当前线程所持有的页面和隔离上下文。"""
+        self._close_page()
+
+    def park_chat_context(self, account_id):
+        """Keep the isolated browser cache, closing the completed conversation tab."""
+        local = self._ensure_local()
+        if not self.page or self.current_acc_id != account_id or not self.current_context_id:
+            return
+        target = self.page.send("Target.getTargetInfo")["result"]["targetInfo"]["targetId"]
+        if not self.browser.send("Target.closeTarget", {"targetId": target})["result"]["success"]:
+            return
+        self.page.close()
+        self.page = None
+        with self._contexts_lock:
+            if account_id in self._idle_chat_contexts or len(self._idle_chat_contexts) >= 4:
+                return  # The worker's normal cleanup disposes this context.
+            self._idle_chat_contexts[account_id] = (
+                self.current_context_id, local.proxy_config, getattr(local, "proxy_relay", None),
+                getattr(local, "download_dir", None),
+            )
+            self.current_context_id = self.current_acc_id = None
+            local.proxy_config = local.proxy_relay = local.download_dir = None
+
+    def resume_chat_context(self, account_id, cookies, expires):
+        with self._contexts_lock:
+            cached = self._idle_chat_contexts.pop(account_id, None)
+        if cached is None:
+            return
+        local = self._ensure_local()
+        self.current_context_id, local.proxy_config, local.proxy_relay, local.download_dir = cached
+        try:
+            if local.proxy_config == getattr(local, "proxy_snapshot", None):
+                target = self.browser.send("Target.createTarget", {
+                    "url": "about:blank", "browserContextId": self.current_context_id,
+                })["result"]["targetId"]
+                self.page = CDP(f"ws://127.0.0.1:{self.cfg.cdp_port}/devtools/page/{target}")
+                self.page.send("Network.enable")
+                self.page.send("Page.enable")
+                self.page.send("Runtime.enable")
+                self._apply_cookies(self.page, cookies, expires)
+                self.page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
+                if (self._wait_ws_ready(self.page, self.cfg.login_wait)
+                        and self.page.js("location.origin + location.pathname") == "https://muse.ai/thread/new"
+                        and self.page.js("document.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]').length") == 0):
+                    self.current_acc_id = account_id
+                    return
+        except Exception as exc:
+            log.warning("Warm chat context unavailable: %s", type(exc).__name__)
         self._close_page()
 
     def refresh(self, cookies: dict, expires: dict | None = None, account_id: str | None = None):
@@ -1326,6 +1426,8 @@ class MuseEngine:
                         && (button.contains(el) || el.closest('[aria-label*="视频播放器"], [aria-label*="video player" i]')));
                     if (v) {
                         clearInterval(timer);
+                        v.muted = true;
+                        v.pause();
                         const src = v.currentSrc || v.src;
                         resolve(JSON.stringify({tid:'video-player', src, vSrc:src, hasVideo:true,
                             afterLastUser:true, w:v.videoWidth, h:v.videoHeight}));
@@ -1475,16 +1577,10 @@ class MuseEngine:
                 stage_msg = "已提交指令，等待 Muse 响应..."
                 if seen_stop:
                     milestone = 30
-                    stage_msg = "Muse 已接单，正在云端规划与渲染画面..." if expect == "video" else "Muse 正在绘制图片..."
+                    stage_msg = "Muse 正在处理视频请求…" if expect == "video" else "Muse 正在绘制图片..."
                 if is_new_agent_reply or has_pending_card_now:
                     milestone = 45
-                    stage_msg = "Muse 正在云端渲染/分段合成视频画面，后台持续干活中..." if expect == "video" else "Muse 正在输出高清图像..."
-                if expect == "video" and elapsed > 60.0 and (has_stop or is_new_agent_reply or has_pending_card_now):
-                    milestone = 62
-                    stage_msg = "长视频云端分段合成较耗时，后台仍在正常渲染，请耐心等待..."
-                if expect == "video" and elapsed > 150.0 and (has_stop or is_new_agent_reply or has_pending_card_now):
-                    milestone = 75
-                    stage_msg = "大规格视频正在云端收尾压制，完成后将自动回传文件..."
+                    stage_msg = "Muse 已回复，等待视频附件…" if expect == "video" else "Muse 正在输出高清图像..."
                 # 新对话地址可能在两次进度变化之间才出现，不能等到视频完成才上报。
                 href = (st.get("href") or "").split("?", 1)[0].split("#", 1)[0].rstrip("/")
                 if (expect == "video" and href != reported_thread
@@ -1720,6 +1816,11 @@ class MuseEngine:
       try{
         var u = src;
         if(!u) return JSON.stringify({ok:false,err:'no-media-src'});
+        if(expect === 'video'){
+          for(const v of document.querySelectorAll('video')){
+            if((v.currentSrc || v.src) === u){ v.muted = true; v.pause(); }
+          }
+        }
         var r = await fetch(u);
         if(!r.ok) return JSON.stringify({ok:false,err:'media-http-'+r.status});
         var b = await r.blob();
@@ -2765,6 +2866,35 @@ class MuseEngine:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
 
     # ---------------- 主流程 ----------------
+    def retrieve_video(self, account, thread_url, prompt, timeout):
+        """Read only the matching turn. Never enter the composer or the resend loop."""
+        deadline = time.monotonic() + timeout
+        self.ensure_page(account["cookies"], account.get("cookies_exp"), account_id=account["id"], target_url=thread_url)
+        while time.monotonic() < deadline:
+            self._scroll_bottom()
+            turn = self.page.js("""(() => {
+                const log = document.querySelector('#hatch-chat-scroll, [role="log"]');
+                const user = log?.querySelectorAll('div[class*="chat-user-bubble"], [data-testid*="user-message"]');
+                return {url: location.origin + location.pathname, text: user?.[user.length-1]?.innerText || ''};
+            })()""")
+            if turn and turn["url"].rstrip("/") == thread_url and turn["text"]:
+                if "".join(prompt.split()) != "".join(turn["text"].split()):
+                    raise MuseGenerationError("原对话已变化，无法确认视频归属，请打开 Muse 核对")
+                att = next((a for a in reversed(self.attachments()) if a.get("afterLastUser") and a.get("vSrc")), None)
+                if not att:
+                    att = self._open_turn_video(True)
+                if att and att.get("vSrc"):
+                    data, mime, url = self.extract_bytes(att["vSrc"], expect="video", retries=1)
+                    if not data or not (data[4:8] == b"ftyp" or data.startswith(bytes.fromhex("1a45dfa3"))):
+                        raise MuseGenerationError("原视频文件格式异常")
+                    name = uuid.uuid4().hex + (".mp4" if data[4:8] == b"ftyp" else ".webm")
+                    os.makedirs(self.cfg.media_dir, exist_ok=True)
+                    with open(os.path.join(self.cfg.media_dir, name), "wb") as f:
+                        f.write(data)
+                    return {"filename": name, "size": len(data), "kind": "video", "thread_url": thread_url}
+            time.sleep(3)
+        raise MuseGenerationError("原对话暂未找到对应成片")
+
     def generate(self, cookies: dict, prompt: str, expect: str = "image",
                  timeout: int = 240, expires: dict | None = None, account_id: str | None = None,
                  on_progress=None, reference_image: str | None = None,
@@ -2772,6 +2902,8 @@ class MuseEngine:
                  stop_event=None, thread_url: str | None = None,
                  allow_text_only: bool = False) -> dict:
         deadline = time.monotonic() + timeout
+        if expect == "video" and account_id and not thread_url and self.page is None:
+            self.resume_chat_context(account_id, cookies, expires)
         self.ensure_page(cookies, expires, account_id=account_id, target_url=thread_url)
         if thread_url:
             # 等待历史对话气泡与附件完全渲染稳定，再记录基线并发送追问
@@ -2791,6 +2923,8 @@ class MuseEngine:
             self.reset_thread(for_chat=False)
         self._scroll_bottom()
         refs = list(reference_images or ([] if not reference_image else [reference_image]))
+        if expect == "video":
+            self._emit_progress(on_progress, 17, "正在上传参考素材…" if refs else "正在准备发送指令…")
         upload = self._attach_images(refs) if refs else None
         if not refs:
             self._clear_attachments()
@@ -2822,6 +2956,8 @@ class MuseEngine:
             raise MuseGenerationError("任务准备超时，已停止发送")
         if self._send(prompt) not in ("clicked", "enter-sent"):
             raise MuseGenerationError("提示词发送未确认，已停止生成")
+        if expect == "video":
+            self._emit_progress(on_progress, 20, "已发送指令，等待 Muse 响应…")
         if is_followup:
             # 确认追问消息已真正离开输入框（若仍留在输入框则补点一次发送）
             t_sent = time.time() + 6.0
@@ -2861,7 +2997,7 @@ class MuseEngine:
                 self._emit_progress(
                     on_progress,
                     88,
-                    "视频已在云端生成完毕！正在回传大体积视频文件（回传较慢，后台正在全力拉取中，请勿关闭）...",
+                    "已发现视频，正在保存到本机…",
                 )
             else:
                 self._emit_progress(on_progress, 88, "图片已生成，正在提取高清原图...")
@@ -2899,7 +3035,7 @@ class MuseEngine:
                 self._emit_progress(
                     on_progress,
                     92,
-                    "视频文件较大，正在切换浏览器高速通道回传到本地（仍在干活中，请稍候）...",
+                    "正在通过浏览器下载成片…",
                 )
             path = self._download_fallback(selected_src)
             if not path:

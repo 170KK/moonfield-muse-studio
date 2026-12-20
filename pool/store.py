@@ -244,6 +244,11 @@ class Store:
             _write(self.cfg.accounts_file, self.accounts)
             return len(self.accounts) != n
 
+    def assignable_accounts(self) -> list[dict]:
+        """自动分配只考虑启用且未判定异常的账号，忙碌与否由调度器判断。"""
+        return [a for a in self.accounts
+                if a.get("enabled", True) and a.get("cookies") and a.get("ok") is not False]
+
     def pick_account(self, preferred_id: str | None = None, rotate: bool = True,
                      force_rotate: bool = False, exclude_id: str | None = None,
                      exclude_ids: set[str] | list[str] | None = None,
@@ -251,7 +256,7 @@ class Store:
         """选择可用账号：优先复用当前已预热的健康账号（减少切号重连耗时），每满 15 次或遇错自动轮转。
         exclude_ids: 需要排除的账号 ID 集合（例如正在被其他并发线程占用的账号）。"""
         with _LOCK:
-            live = [a for a in self.accounts if a.get("enabled", True) and a.get("cookies")]
+            live = self.assignable_accounts()
             if not live:
                 return None
             blocked = set(exclude_ids or [])
@@ -268,7 +273,7 @@ class Store:
                     live = [a for a in live if a["id"] != exclude_id] or live
             if preferred_id and not rotate and not force_rotate:
                 for a in live:
-                    if a["id"] == preferred_id and a.get("ok") is not False:
+                    if a["id"] == preferred_id:
                         self._sticky_id = preferred_id
                         self._sticky_count = 1
                         if record_use:
@@ -276,10 +281,7 @@ class Store:
                             a["use_count"] = a.get("use_count", 0) + 1
                             _write(self.cfg.accounts_file, self.accounts)
                         return a
-            healthy = [a for a in live if a.get("ok") is not False]
-            candidates = healthy if healthy else live
-            candidates.sort(key=lambda a: (a.get("last_used") or 0.0, a.get("use_count") or 0))
-            acc = candidates[0]
+            acc = min(live, key=lambda a: (a.get("last_used") or 0.0, a.get("use_count") or 0))
             self._sticky_id = acc["id"]
             self._sticky_count = 1
             if record_use:

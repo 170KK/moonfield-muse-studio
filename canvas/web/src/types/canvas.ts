@@ -49,6 +49,7 @@ export type CanvasNodeVideo = {
     status: CanvasNodeStatus;
     waitingThreadUrl?: string;
     videoTaskId?: string;
+    videoTaskModel?: string;
     museAccountId?: string;
     museThreadUrl?: string;
     errorDetails?: string;

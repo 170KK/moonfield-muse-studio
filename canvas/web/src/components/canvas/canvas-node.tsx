@@ -479,6 +479,10 @@ function NodeContent(props: NodeContentRendererProps) {
     if (props.node.type === CanvasNodeType.Config && props.renderNodeContent) return props.renderNodeContent(props.node);
     if (props.isBatchRoot && props.node.type === CanvasNodeType.Image) return <ImageNodeContent {...props} />;
     if (props.node.type === CanvasNodeType.Text && props.node.metadata?.texts?.length && (props.node.metadata.status !== "error" || props.node.metadata.texts.some((text) => text.content))) return <TextContent {...props} />;
+    if (props.node.type === CanvasNodeType.Video && props.node.metadata?.status === "loading" && !props.node.metadata.content) {
+        return <VideoGeneratingStatus key={props.node.id} trackKey={props.node.id} targetSeconds={Number(props.node.metadata.seconds) || 6}
+            progress={props.node.metadata.progress} stageText={props.node.metadata.stageText} />;
+    }
     if (props.node.metadata?.status === "loading" && !props.node.metadata?.content) return <LoadingContent theme={props.theme} />;
     if (props.node.metadata?.status === "error" && !props.node.metadata?.content) return <ErrorContent node={props.node} theme={props.theme} onRetry={props.onRetry} />;
 
@@ -854,7 +858,7 @@ function CanvasVideoPlayer({ src, className, nodeId, onDoubleClick }: { src: str
     );
 }
 
-function VideoNodeContent({ node, theme, scale, batchExpanded, onToggleBatch, onSetBatchPrimary, onDuplicateBatchImage, onDownloadBatchImage, onDeleteBatchImage, onViewBatchImage }: NodeContentRendererProps) {
+function VideoNodeContent({ node, theme, scale, onRetryBatchImage, batchExpanded, onToggleBatch, onSetBatchPrimary, onDuplicateBatchImage, onDownloadBatchImage, onDeleteBatchImage, onViewBatchImage }: NodeContentRendererProps) {
     const { t } = useTranslation();
     const videos = node.metadata?.videos || [];
     const batchCount = videos.length;
@@ -901,6 +905,7 @@ function VideoNodeContent({ node, theme, scale, batchExpanded, onToggleBatch, on
                               video={videoItem}
                               index={index}
                               scale={scale}
+                              onRetrieve={() => onRetryBatchImage?.(videoItem.id)}
                               onSetPrimary={() => onSetBatchPrimary?.(videoItem.id)}
                               onDuplicate={() => onDuplicateBatchImage?.(videoItem.id)}
                               onDownload={() => onDownloadBatchImage?.(videoItem.id)}
@@ -946,6 +951,7 @@ function VideoNodeContent({ node, theme, scale, batchExpanded, onToggleBatch, on
 }
 
 function ExpandedVideoCard({
+    onRetrieve,
     node,
     video,
     index,
@@ -957,6 +963,7 @@ function ExpandedVideoCard({
     onView,
 }: {
     node: CanvasNodeData;
+    onRetrieve: () => void;
     video: NonNullable<CanvasNodeData["metadata"]>["videos"] extends Array<infer T> | undefined ? T : never;
     index: number;
     scale: number;
@@ -1004,7 +1011,10 @@ function ExpandedVideoCard({
             ) : (
                 <div className="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center" style={{ background: theme.node.fill, color: isError ? theme.node.text : theme.node.activeStroke }}>
                     {isError ? (
-                        <span className="text-xs leading-5 text-red-400">{video.errorDetails || t("canvas.node.failed")}</span>
+                        <>
+                            <span className="line-clamp-3 text-xs leading-5 text-red-400">{video.errorDetails || t("canvas.node.failed")}</span>
+                            {video.videoTaskId ? <button type="button" className="rounded border px-2 py-1 text-xs" onClick={(e) => { e.stopPropagation(); onRetrieve(); }}>{t("canvas.nodeToolbar.queryVideoTask")}</button> : null}
+                        </>
                     ) : video.waitingThreadUrl ? (
                         <span className="text-sm">等待确认，请在 Muse 对话中继续</span>
                     ) : null}
@@ -1281,7 +1291,7 @@ function VideoGeneratingStatus({
     stageText?: string;
 }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
-    const { t, i18n } = useTranslation();
+    const { i18n } = useTranslation();
     const isEn = i18n.resolvedLanguage?.startsWith("en") ?? false;
     const startMs = useMemo(() => {
         const existing = loadingStartTimes.get(trackKey);
@@ -1300,85 +1310,25 @@ function VideoGeneratingStatus({
         return () => window.clearInterval(timer);
     }, [startMs]);
 
-    const isLongVideo = targetSeconds > 10;
     const isTransferStage = (progress ?? 0) >= 85;
-    const pct = typeof progress === "number" && progress > 0 ? Math.min(99, Math.max(5, Math.round(progress))) : undefined;
-    const resolvedStage =
-        stageText ||
-        (sec < 12
-            ? isEn
-                ? "Submitting task to Muse..."
-                : "正在提交任务并唤醒 Muse 线程..."
-            : isLongVideo
-              ? isEn
-                  ? `Rendering ${targetSeconds}s long video in cloud...`
-                  : `Muse 正在云端分段生成 ${targetSeconds}s 长视频...`
-              : isEn
-                ? "Muse is rendering video frames..."
-                : "Muse 正在云端渲染视频画面...");
-
-    const showSlowBanner = isLongVideo || isTransferStage || sec >= 40;
-    const slowBannerText = isTransferStage
-        ? isEn
-            ? "📦 Large video file is transferring back slowly — backend is actively pulling, please wait"
-            : "📦 视频已出片，大文件回传较慢 · 后台正在全力拉取，请勿关闭"
-        : isLongVideo
-          ? isEn
-              ? `⏳ ${targetSeconds}s long video: cloud stitching & file return take several minutes — actively working`
-              : `⏳ ${targetSeconds}s 长视频分段合成与回传较慢 · 后台正在持续干活，请耐心等待`
-          : isEn
-            ? "⏳ Cloud rendering & video transfer in progress — backend is actively working"
-            : "⏳ 云端渲染与回传需要一点时间 · 后台正在正常干活，请稍候";
+    const resolvedStage = stageText || (isEn ? "Preparing video request…" : "正在准备视频任务…");
+    const title = isTransferStage ? (isEn ? "Retrieving" : "取回中") : (isEn ? "In progress" : "处理中");
 
     return (
         <div
             className="flex h-full w-full flex-col items-center justify-center gap-2 px-3.5 py-3 text-center"
             style={{ background: theme.node.fill, color: theme.node.activeStroke }}
         >
-            <div className="relative grid size-10 shrink-0 place-items-center">
-                <div
-                    className="size-10 animate-spin rounded-full border-2"
-                    style={{
-                        borderColor: theme.node.stroke,
-                        borderTopColor: isTransferStage ? "#f59e0b" : theme.node.activeStroke,
-                    }}
-                />
-                {pct !== undefined ? <span className="absolute text-[9px] font-semibold tabular-nums">{pct}%</span> : null}
-            </div>
-            <div className="flex items-center gap-1.5 text-[10px] font-medium tracking-wide">
-                <span>{t("canvas.node.generating")}</span>
-                <span className="opacity-60">·</span>
-                <span className="rounded bg-white/10 px-1.5 py-0.5 text-[9px] font-semibold">{targetSeconds}s</span>
-            </div>
-            {pct !== undefined ? (
-                <div className="h-1.5 w-full max-w-[168px] overflow-hidden rounded-full" style={{ background: theme.node.stroke }}>
-                    <div
-                        className="h-full rounded-full transition-all duration-500"
-                        style={{
-                            width: `${pct}%`,
-                            background: isTransferStage ? "#f59e0b" : theme.node.activeStroke,
-                        }}
-                    />
-                </div>
-            ) : null}
+            <div className="size-7 shrink-0 animate-spin rounded-full border-2"
+                style={{ borderColor: theme.node.stroke, borderTopColor: isTransferStage ? "#f59e0b" : theme.node.activeStroke }} />
+            <div className="text-[10px] font-medium">{title} · {targetSeconds}s</div>
             <div className="text-[10px] tabular-nums opacity-85">
                 {isEn ? `Elapsed ${formatElapsedDuration(sec)}` : `已运行 ${formatElapsedDuration(sec)}`}
             </div>
-            <div className="max-w-[196px] text-[10px] leading-snug opacity-90" style={{ color: theme.node.text }}>
+            <div role="status" title={resolvedStage} className="line-clamp-5 max-w-[196px] break-words text-[10px] leading-snug opacity-90" style={{ color: theme.node.text }}>
                 {resolvedStage}
             </div>
-            {showSlowBanner ? (
-                <div
-                    className="mt-0.5 max-w-[204px] rounded-lg border px-2 py-1 text-[9.5px] leading-snug"
-                    style={{
-                        borderColor: "rgba(245, 158, 11, 0.38)",
-                        background: "rgba(245, 158, 11, 0.11)",
-                        color: "#fbbf24",
-                    }}
-                >
-                    {slowBannerText}
-                </div>
-            ) : null}
+
         </div>
     );
 }

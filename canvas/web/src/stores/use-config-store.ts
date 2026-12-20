@@ -177,8 +177,8 @@ function findChannelModel(config: AiConfig, value: string): { channel: ModelChan
     const decoded = decodeChannelModel(value);
     const name = decoded?.model || value;
     const channel =
-        (decoded ? config.channels.find((item) => item.id === decoded.channelId && item.models.some((m) => m.name === name)) : undefined) ||
-        config.channels.find((item) => item.models.some((model) => model.name === name));
+        decoded ? config.channels.find((item) => item.id === decoded.channelId)
+                : config.channels.find((item) => item.models.some((model) => model.name === name));
     const model = channel?.models.find((item) => item.name === name);
     return channel && model ? { channel, model } : null;
 }

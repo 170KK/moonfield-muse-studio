@@ -359,6 +359,19 @@ function InfiniteCanvasPage() {
         if (request?.controller === controller) generationRequestsRef.current.delete(targetNodeId);
     }, []);
 
+    // Only attach the background cache to the exact task still displayed.
+    const cacheVideo = useCallback((nodeId: string, taskId: string, url?: string) => (file: UploadedFile) => {
+        setNodes((prev) => prev.map((item) => {
+            const m = item.metadata;
+            if (item.id !== nodeId || !m || !url) return item;
+            const cached = { storageKey: file.storageKey, bytes: file.bytes, ...(file.width && file.height ? { naturalWidth: file.width, naturalHeight: file.height } : {}), durationMs: file.durationMs };
+            const main = m.videoTaskId === taskId && m.content === url;
+            if (!main && !m.videos?.some((v) => v.videoTaskId === taskId && v.content === url)) return item;
+            const videos = m.videos?.map((v) => v.videoTaskId === taskId && v.content === url ? { ...v, ...cached } : v);
+            return { ...item, metadata: { ...m, ...(main ? cached : {}), videos } };
+        }));
+    }, []);
+
     const completeVideoNodeTask = useCallback(
         async (nodeId: string, config: Parameters<typeof buildGenerationConfig>[0], prompt: string, images: Parameters<typeof createVideoGenerationTask>[2], signal: AbortSignal, extra: CanvasNodeData["metadata"] = {}, videos: ReferenceVideo[] = [], audios: ReferenceAudio[] = []) => {
             // 同链节点自动继承共享 Muse 线程（优先同 workflowGroupId 兄弟节点，其次上游视频节点）
@@ -405,6 +418,7 @@ function InfiniteCanvasPage() {
             }
             const rawResult = await waitForVideoGenerationTask(config, task, {
                 signal,
+                directPlayback: true,
                 onProgress: ({ progress, stageText }) => {
                     setNodes((prev) =>
                         prev.map((item) => {
@@ -417,7 +431,7 @@ function InfiniteCanvasPage() {
                     );
                 },
             });
-            const video = await storeGeneratedVideo(rawResult);
+            const video = await storeGeneratedVideo(rawResult, cacheVideo(nodeId, task.id, rawResult.url));
             const resolvedThreadUrl = rawResult.museThreadUrl || inheritedThreadUrl;
             const resolvedAccountId = rawResult.museAccountId || inheritedAccountId;
             setNodes((prev) =>
@@ -580,9 +594,6 @@ function InfiniteCanvasPage() {
                     for (const imgNode of candidateImgNodes.slice(0, 4)) {
                         try {
                             const dUrl = await imageToDataUrl({
-                                id: imgNode.id,
-                                name: `${imgNode.title || "ref"}.png`,
-                                type: imgNode.metadata?.mimeType || "image/png",
                                 dataUrl: imgNode.metadata?.content || "",
                                 storageKey: imgNode.metadata?.storageKey,
                             });
@@ -1036,6 +1047,36 @@ function InfiniteCanvasPage() {
         setMuseChatNodeId(anchorNode.id);
     }, [getCanvasCenter, panViewportToRect]);
 
+    const retrieveVideoSlot = useCallback(async (node: CanvasNodeData, slot: CanvasNodeVideo, manual = false) => {
+        const taskId = slot.videoTaskId;
+        if (!taskId || slot.content || generationRequestsRef.current.has(slot.id)) return;
+        const controller = startGenerationRequest(slot.id, node.id, node.id);
+        const update = (patch: Partial<CanvasNodeVideo>) => setNodes((prev) => prev.map((item) => {
+            if (item.id !== node.id) return item;
+            const videos = item.metadata?.videos?.map((v) => v.id === slot.id && v.videoTaskId === taskId && !v.content ? { ...v, ...patch } : v);
+            return { ...item, metadata: { ...item.metadata, videos } };
+        }));
+        try {
+            const config = buildGenerationConfig(effectiveConfig, node, "video");
+            const model = slot.videoTaskModel || config.model;
+            if (!isAiConfigReady(config, model)) throw new Error(t("workbench.configFirst"));
+            update({ status: NODE_STATUS_LOADING, stageText: "正在查询原视频任务…", errorDetails: undefined });
+            const result = await waitForVideoGenerationTask(config, { id: taskId, model, provider: "openai" }, {
+                signal: controller.signal, directPlayback: true, retrieve: manual, onProgress: update,
+            });
+            const file = await storeGeneratedVideo(result, cacheVideo(node.id, taskId, result.url));
+            if (!controller.signal.aborted) update({
+                status: NODE_STATUS_SUCCESS, content: file.url, storageKey: file.storageKey, bytes: file.bytes,
+                mimeType: file.mimeType, naturalWidth: file.width || slot.naturalWidth, naturalHeight: file.height || slot.naturalHeight,
+                museThreadUrl: result.museThreadUrl, museAccountId: result.museAccountId, progress: undefined, stageText: undefined,
+            });
+        } catch (error) {
+            if (!controller.signal.aborted) update({ status: NODE_STATUS_ERROR, errorDetails: error instanceof Error ? error.message : t("canvas.node.failed") });
+        } finally {
+            finishGenerationRequest(slot.id, controller);
+        }
+    }, [cacheVideo, effectiveConfig, finishGenerationRequest, isAiConfigReady, startGenerationRequest, t]);
+
     const pollVideoNodeTask = useCallback(
         async (node: CanvasNodeData, silent = false) => {
             const taskId = node.metadata?.videoTaskId;
@@ -1060,6 +1101,8 @@ function InfiniteCanvasPage() {
                     { id: taskId, provider: node.metadata?.videoTaskProvider === "gemini" ? "gemini" : "openai", model: generationConfig.model },
                     {
                         signal: controller.signal,
+                        directPlayback: true,
+                        retrieve: !silent,
                         onProgress: ({ progress, stageText }) => {
                             setNodes((prev) =>
                                 prev.map((item) => {
@@ -1073,7 +1116,7 @@ function InfiniteCanvasPage() {
                         },
                     },
                 );
-                const video = await storeGeneratedVideo(rawResult);
+                const video = await storeGeneratedVideo(rawResult, cacheVideo(node.id, taskId, rawResult.url));
                 setNodes((prev) =>
                     prev.map((item) =>
                         item.id === node.id
@@ -1086,6 +1129,7 @@ function InfiniteCanvasPage() {
                                   generateAudio: generationConfig.videoGenerateAudio,
                                   watermark: generationConfig.videoWatermark,
                                   videoMode: generationConfig.videoMode,
+                                  ...(rawResult.url ? { poolMediaUrl: rawResult.url } : {}),
                                   ...(rawResult.museThreadUrl ? { museThreadUrl: rawResult.museThreadUrl } : {}),
                                   ...(rawResult.museAccountId ? { museAccountId: rawResult.museAccountId } : {}),
                                   ...(rawResult.museReplyText ? { museReplyText: rawResult.museReplyText } : {}),
@@ -1270,7 +1314,14 @@ function InfiniteCanvasPage() {
 
     useEffect(() => {
         if (!projectLoaded) return;
-        nodesRef.current.filter(hasResumableVideoTask).forEach((node) => void pollVideoNodeTask(node, true));
+        for (const node of nodesRef.current) {
+            if (hasResumableVideoTask(node)) void pollVideoNodeTask(node, true);
+            for (const slot of node.metadata?.videos || []) {
+                if (slot.status === NODE_STATUS_LOADING && slot.videoTaskId && !slot.content && slot.videoTaskId !== node.metadata?.videoTaskId) {
+                    void retrieveVideoSlot(node, slot);
+                }
+            }
+        }
         // Resume once after the current canvas is restored, not on later config identity changes.
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [projectLoaded]);
@@ -1806,6 +1857,74 @@ function InfiniteCanvasPage() {
             metadata: { ...toolbarVideo },
         };
     }
+    const batch = toolbarRoot?.metadata?.videos;
+    const inspectSource = toolbarVideo ?? (batch && batch.length > 1
+        ? batch.find((v) => v.id === (toolbarRoot?.metadata?.primaryVideoId || batch[0].id))
+        : toolbarRoot?.metadata);
+    const inspectSourceRef = useRef(inspectSource);
+    const inspection = useRef<{ controller: AbortController; taskId?: string } | null>(null);
+    useLayoutEffect(() => {
+        inspectSourceRef.current = inspectSource;
+        const pending = inspection.current;
+        if (pending?.taskId && inspectSource?.videoTaskId && pending.taskId !== inspectSource.videoTaskId) {
+            pending.controller.abort();
+        }
+    }, [inspectSource]);
+    useLayoutEffect(() => () => inspection.current?.controller.abort(), [
+        toolbarRoot?.id, toolbarVideo?.id, toolbarRoot?.metadata?.primaryVideoId,
+    ]);
+
+    const inspectToolbarCard = async (node: CanvasNodeData) => {
+        if (inspection.current) return;
+        const controller = new AbortController();
+        const { signal } = controller;
+        const pending = { controller, taskId: inspectSourceRef.current?.videoTaskId };
+        inspection.current = pending;
+        const key = "canvas-muse-inspect";
+        const show = (text: string, cancellable = true) => {
+            if (signal.aborted) return;
+            void message.loading({ key, duration: 0, content: <span data-node-toolbar="">
+                {text}
+                {cancellable && <button type="button" className="ml-3 text-blue-500" onClick={() => controller.abort()}>取消等待</button>}
+            </span> });
+        };
+        const cleanup = () => {
+            if (inspection.current !== pending) return;
+            inspection.current = null;
+            message.destroy(key);
+        };
+        signal.addEventListener("abort", cleanup, { once: true });
+        try {
+            let source = inspectSourceRef.current;
+            if (node.type === CanvasNodeType.Video && !source?.videoTaskId && source?.status === "loading") {
+                show("正在创建视频任务，对话就绪后自动打开");
+                while (!source?.videoTaskId && source?.status === "loading") {
+                    await new Promise((resolve) => setTimeout(resolve, 400));
+                    signal.throwIfAborted();
+                    source = inspectSourceRef.current;
+                }
+            }
+            if (node.type === CanvasNodeType.Video && !source?.videoTaskId && (!source?.museAccountId || !source.museThreadUrl)) {
+                throw new Error("这张视频卡片没有保存对应的 Muse 对话");
+            }
+            pending.taskId = source?.videoTaskId;
+            show("正在查询 Muse 对话…");
+            await openMuseInspectWindow(effectiveConfig, {
+                taskId: source?.museThreadUrl && source.museAccountId && source.status !== "loading" ? undefined : source?.videoTaskId,
+                accountId: source?.museAccountId,
+                threadUrl: source?.museThreadUrl,
+            }, {
+                signal,
+                onProgress: (progress) => show(`正在等待 Muse 创建对话${progress ? `（${progress}%）` : ""}，就绪后自动打开`),
+                onOpening: () => show("正在打开 Muse 窗口…", false),
+            });
+            if (!signal.aborted) message.success("已打开 Muse 窗口，可直接查看实时生成进度与对话");
+        } catch (err) {
+            if (!signal.aborted) message.error(err instanceof Error ? err.message : "打开 Muse 窗口失败");
+        } finally {
+            cleanup();
+        }
+    };
     const infoNode = infoNodeId ? nodeById.get(infoNodeId) || null : null;
     const cropNode = cropNodeId ? nodeById.get(cropNodeId) || null : null;
     const maskEditNode = maskEditNodeId ? nodeById.get(maskEditNodeId) || null : null;
@@ -3560,7 +3679,7 @@ function InfiniteCanvasPage() {
         [createAudioFileNode, createImageFileNode, createVideoFileNode, screenToCanvas, size.height, size.width],
     );
 
-    const insertAssistantImageRef = useRef<((asset: { id: string; prompt?: string; dataUrl: string; storageKey?: string }, options?: { position?: Position; keepSelection?: boolean }) => Promise<string>) | null>(null);
+    const insertAssistantImageRef = useRef<((asset: CanvasAssistantImage, options?: { position?: Position; keepSelection?: boolean }) => Promise<string>) | null>(null);
 
     const handleDrop = useCallback(
         (event: ReactDragEvent<HTMLDivElement>) => {
@@ -3572,32 +3691,32 @@ function InfiniteCanvasPage() {
                     const dropPos = screenToCanvas(event.clientX, event.clientY);
                     if (asset.kind === "video") {
                         const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Video];
-                        const nextSize = fitNodeSize(asset.width || spec.width, asset.height || spec.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
+                        const nextSize = fitNodeSize(asset.data.width || spec.width, asset.data.height || spec.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
                         const id = `video-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
                         setNodes((prev) => [
                             ...prev,
                             {
                                 id,
                                 type: CanvasNodeType.Video,
-                                title: asset.prompt || asset.id,
+                                title: asset.title || asset.id,
                                 position: { x: dropPos.x - nextSize.width / 2, y: dropPos.y - nextSize.height / 2 },
                                 width: nextSize.width,
                                 height: nextSize.height,
                                 metadata: {
-                                    content: asset.dataUrl,
-                                    storageKey: asset.storageKey,
+                                    content: asset.data.url,
+                                    storageKey: asset.data.storageKey,
                                     status: NODE_STATUS_SUCCESS,
-                                    naturalWidth: asset.width,
-                                    naturalHeight: asset.height,
+                                    naturalWidth: asset.data.width,
+                                    naturalHeight: asset.data.height,
                                 },
                             },
                         ]);
                         setSelectedNodeIds(new Set([id]));
-                    } else {
+                    } else if (asset.kind === "image") {
                         const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
-                        const nextSize = fitNodeSize(asset.width || spec.width, asset.height || spec.height, spec.width, spec.height);
+                        const nextSize = fitNodeSize(asset.data.width || spec.width, asset.data.height || spec.height, spec.width, spec.height);
                         void insertAssistantImageRef.current?.(
-                            { id: `asset-${Date.now()}`, prompt: asset.prompt || asset.id, dataUrl: asset.dataUrl, storageKey: asset.storageKey },
+                            { id: `asset-${Date.now()}`, prompt: asset.title || asset.id, dataUrl: asset.data.dataUrl, storageKey: asset.data.storageKey },
                             { position: { x: dropPos.x - nextSize.width / 2, y: dropPos.y - nextSize.height / 2 } },
                         );
                     }
@@ -4482,11 +4601,12 @@ function InfiniteCanvasPage() {
                 if (task.provider === "openai") {
                     setNodes((prev) => prev.map((item) => item.id !== nodeId ? item : {
                         ...item,
-                        metadata: { ...item.metadata, videos: item.metadata?.videos?.map((v) => v.id === newSlotId ? { ...v, videoTaskId: task.id } : v) },
+                        metadata: { ...item.metadata, videos: item.metadata?.videos?.map((v) => v.id === newSlotId ? { ...v, videoTaskId: task.id, videoTaskModel: task.model } : v) },
                     }));
                 }
                 const rawResult = await waitForVideoGenerationTask(generationConfig, task, {
                     signal: controller.signal,
+                    directPlayback: true,
                     onProgress: ({ progress, stageText }) => {
                         setNodes((prev) =>
                             prev.map((item) => {
@@ -4517,7 +4637,7 @@ function InfiniteCanvasPage() {
                         );
                     },
                 });
-                const video = await storeGeneratedVideo(rawResult);
+                const video = await storeGeneratedVideo(rawResult, cacheVideo(nodeId, task.id, rawResult.url));
                 setNodes((prev) =>
                     prev.map((item) => {
                         if (item.id !== nodeId) return item;
@@ -4660,7 +4780,7 @@ function InfiniteCanvasPage() {
                     : await hydrateNodeGenerationContext(
                           buildNodeGenerationContext(isBatchImageRetry ? node.id : sourceNode.id, nodesRef.current, connectionsRef.current, effectiveBasePrompt),
                       );
-            const prompt = (isBatchImageRetry ? context?.prompt : savedImageMetadata?.prompt || context?.prompt || "").trim();
+            const prompt = ((isBatchImageRetry ? context?.prompt : savedImageMetadata?.prompt || context?.prompt) || "").trim();
             if (!prompt) {
                 message.warning(t("canvas.projectPage.retryPromptMissing"));
                 return;
@@ -4870,7 +4990,14 @@ function InfiniteCanvasPage() {
         );
     }, []);
 
-    const retryBatchImage = useCallback((node: CanvasNodeData, imageId: string) => void handleRetryNode(node, imageId), [handleRetryNode]);
+    const retryBatchImage = useCallback((node: CanvasNodeData, imageId: string) => {
+        if (node.type === CanvasNodeType.Video) {
+            const slot = node.metadata?.videos?.find((v) => v.id === imageId);
+            if (slot) void retrieveVideoSlot(node, slot, true);
+            return;
+        }
+        void handleRetryNode(node, imageId);
+    }, [handleRetryNode, retrieveVideoSlot]);
 
     const generateImageFromTextNode = useCallback(
         (node: CanvasNodeData) => {
@@ -5517,29 +5644,7 @@ function InfiniteCanvasPage() {
                     onGenerateImage={generateImageFromTextNode}
                     onDirectorFromText={handleOpenDirectorFromText}
                     onCaptureLastFrame={(node) => void captureVideoNodeFrame(node.id, "last")}
-                    onOpenMuseWindow={async (targetNode) => {
-                        const hide = message.loading("正在打开本机 Muse 浏览器窗口...", 0);
-                        try {
-                            const meta = targetNode.metadata;
-                            const batch = meta?.videos;
-                            const source = batch && batch.length > 1
-                                ? batch.find((v) => v.id === (meta.primaryVideoId || batch[0].id))
-                                : meta;
-                            if (targetNode.type === CanvasNodeType.Video && !source?.videoTaskId && (!source?.museAccountId || !source.museThreadUrl)) {
-                                throw new Error(source?.status === "loading" ? "正在创建该视频的 Muse 任务，请稍后再试" : "这张视频卡片没有保存对应的 Muse 对话");
-                            }
-                            await openMuseInspectWindow(effectiveConfig, {
-                                taskId: source?.museThreadUrl && source.museAccountId && source.status !== "loading" ? undefined : source?.videoTaskId,
-                                accountId: source?.museAccountId,
-                                threadUrl: source?.museThreadUrl,
-                            });
-                            hide();
-                            message.success("已打开 Muse 窗口，可直接查看实时生成进度与对话");
-                        } catch (err) {
-                            hide();
-                            message.error(err instanceof Error ? err.message : "打开 Muse 窗口失败");
-                        }
-                    }}
+                    onOpenMuseWindow={inspectToolbarCard}
                     onUpload={(node) => handleUploadRequest(node.id)}
                     onDownload={toolbarVideo && toolbarRoot ? () => downloadBatchImage(toolbarRoot, toolbarVideo.id) : downloadNodeImage}
                     onSaveAsset={(node) => void saveNodeAsset(node)}

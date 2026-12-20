@@ -433,8 +433,8 @@ export function VideoDirectorDrawer({
         if (streaming) stopGenerating();
         setExtractingId(msgId);
         try {
-            const explicitJsonWorkflow = workflowEdits[msgId] || parseDirectorWorkflowJson(scriptText);
-            let workflow = explicitJsonWorkflow;
+            const explicitJsonWorkflow = workflowOverrides[msgId] || parseDirectorWorkflowJson(scriptText);
+            let workflow: DirectorStructuredWorkflow | null = explicitJsonWorkflow;
 
             if (!workflow || !workflow.segments.length) {
                 const fullContext = messages

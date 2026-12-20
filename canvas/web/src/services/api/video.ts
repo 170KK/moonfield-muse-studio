@@ -6,7 +6,7 @@ import { dataUrlToFile, readFileAsDataUrl } from "@/lib/image-utils";
 import { clampVideoSeconds, computeVideoSize, inferVideoRatio } from "@/lib/media-size";
 import { getMediaBlob, resolveMediaUrl, uploadMediaFile, type UploadedFile } from "@/services/file-storage";
 import { imageToDataUrl } from "@/services/image-storage";
-import { boolConfig, buildApiUrl, modelOptionName, resolveModelRequestConfig, resolveModelScript, withLocalProxy, type AiConfig } from "@/stores/use-config-store";
+import { boolConfig, buildApiUrl, decodeChannelModel, modelOptionName, resolveModelRequestConfig, resolveModelScript, withLocalProxy, type AiConfig } from "@/stores/use-config-store";
 import { runModelPlugin } from "./model-plugin";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
@@ -24,6 +24,7 @@ type FollowupStepPayload = { type: "text"; text: string } | { type: "media"; med
 type FollowupHistoryItem = { role: "user" | "muse"; text: string; options?: string[] };
 
 type VideoResponse = {
+    recoverable?: boolean;
     id: string;
     status?: string;
     progress?: number;
@@ -47,7 +48,7 @@ type VideoResponse = {
 type ApiVideoResponse = VideoResponse | { code?: number | string; data?: VideoResponse | null; msg?: string; message?: string; error?: { message?: string } };
 type ApiEnvelope<T> = T | { code?: number | string; data?: T | null; msg?: string; message?: string; error?: { message?: string } };
 export type VideoProgressInfo = { progress?: number; stageText?: string };
-type RequestOptions = { signal?: AbortSignal; onProgress?: (info: VideoProgressInfo) => void };
+type RequestOptions = { directPlayback?: boolean; retrieve?: boolean; signal?: AbortSignal; onProgress?: (info: VideoProgressInfo) => void };
 type VideoMediaOptions = RequestOptions & { videos?: ReferenceVideo[]; audios?: ReferenceAudio[]; threadUrl?: string; accountId?: string };
 const apiText = (key: string, options?: Record<string, unknown>) => i18n.t(`apiErrors.${key}`, options);
 
@@ -114,7 +115,7 @@ export type VideoGenerationTaskState =
     | { status: "pending" }
     | { status: "completed"; result: VideoGenerationResult }
     | { status: "needs_input"; threadUrl: string; accountId?: string; replyText: string; options: string[] }
-    | { status: "failed"; error: string };
+    | { status: "failed"; error: string; recoverable?: boolean };
 
 /** Results for scripted (plugin) video models, which run their own create+poll in one shot at task creation. */
 const pluginVideoResults = new Map<string, VideoGenerationResult>();
@@ -135,9 +136,13 @@ export async function requestVideoGeneration(config: AiConfig, prompt: string, r
 }
 
 export async function waitForVideoGenerationTask(config: AiConfig, task: VideoGenerationTask, options?: RequestOptions): Promise<VideoGenerationResult> {
+    let failures = 0;
+    let retrieve = options?.retrieve;
     while (!options?.signal?.aborted) {
         try {
-            const state = await pollVideoGenerationTask(config, task, options);
+            const state = await pollVideoGenerationTask(config, task, { ...options, retrieve });
+            retrieve = false;
+            failures = 0;
             if (state.status === "completed") return state.result;
             if (state.status === "needs_input") {
                 throw new MuseNeedInputClientError({
@@ -147,13 +152,14 @@ export async function waitForVideoGenerationTask(config: AiConfig, task: VideoGe
                     options: state.options,
                 });
             }
-            if (state.status === "failed") throw videoTaskFailed(state.error);
+            if (state.status === "failed") throw videoTaskFailed(state.error, state.recoverable);
         } catch (error) {
             if (options?.signal?.aborted || (error instanceof DOMException && error.name === "AbortError")) {
                 throw error;
             }
-            if (isVideoTaskFailed(error) || isMuseNeedInputError(error)) throw error;
-            // 仅在网络短暂抖动时等待后继续轮询，直到后端返回完成/失败或用户主动停止
+            if (isVideoTaskFailed(error) || isMuseNeedInputError(error) || (error instanceof Error && error.name === "VideoRetrievalFailed")) throw error;
+            if (++failures >= 4) throw new Error("查询视频中断，请检查连接后重新取回原任务。" + (error instanceof Error ? error.message : ""));
+            options?.onProgress?.({ stageText: "暂时无法查询，正在重连（" + failures + "/3），不会重复生成" });
         }
         await delay(2500, options?.signal);
     }
@@ -164,9 +170,9 @@ export function isVideoTaskFailed(error: unknown) {
     return error instanceof Error && error.name === "VideoTaskFailed";
 }
 
-function videoTaskFailed(message: string) {
+function videoTaskFailed(message: string, recoverable = false) {
     const error = new Error(message);
-    error.name = "VideoTaskFailed";
+    error.name = recoverable ? "VideoRetrievalFailed" : "VideoTaskFailed";
     return error;
 }
 
@@ -184,6 +190,10 @@ export async function pollVideoGenerationTask(config: AiConfig, task: VideoGener
     if (task.provider === "plugin") {
         const result = pluginVideoResults.get(task.id);
         return result ? { status: "completed", result } : { status: "failed", error: apiText("pluginVideoExpired") };
+    }
+    const channel = decodeChannelModel(task.model);
+    if (channel && !config.channels.some((item) => item.id === channel.channelId && item.models.some((m) => m.name === channel.model))) {
+        return { status: "failed", recoverable: true, error: "原视频渠道或模型已移除，请恢复配置后重新取回" };
     }
     const requestConfig = resolveModelRequestConfig(config, task.model);
     assertVideoConfig(requestConfig, requestConfig.model);
@@ -235,7 +245,33 @@ function videoPluginResult(result: unknown): VideoGenerationResult {
     throw new Error(apiText("scriptNoVideo"));
 }
 
-export async function storeGeneratedVideo(result: VideoGenerationResult): Promise<UploadedFile> {
+function isLocalMuseVideo(url: string) {
+    return /^http:\/\/(?:127\.0\.0\.1|localhost):18620\/v1\/media\/[^/?#]+\.(?:mp4|webm|mov)(?:[?#]|$)/i.test(url);
+}
+
+export async function storeGeneratedVideo(result: VideoGenerationResult, onCached?: (file: UploadedFile) => void): Promise<UploadedFile> {
+    if (result.url && isLocalMuseVideo(result.url)) {
+        const fallback = { url: result.url, storageKey: "", bytes: result.blob?.size || 0, mimeType: "video/mp4" };
+        if (!result.blob && onCached) {
+            void videoResultFromUrl(result.url).then(async ({ blob }) => {
+                if (blob) onCached(await uploadMediaFile(blob, "video"));
+            }).catch(() => { /* The local copy remains playable. */ });
+            return fallback;
+        }
+        if (!result.blob) return fallback;
+        // Keep the pool copy playable if the browser blocks IndexedDB or media decoding.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+            return await Promise.race([
+                uploadMediaFile(result.blob, "video"),
+                new Promise<UploadedFile>((resolve) => { timer = setTimeout(() => resolve(fallback), 5000); }),
+            ]);
+        } catch {
+            return fallback;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
     if (result.blob) return uploadMediaFile(result.blob, "video");
     if (result.url) {
         try {
@@ -296,7 +332,15 @@ async function createOpenAIVideoTask(config: AiConfig, model: string, prompt: st
 
 async function pollOpenAIVideoTask(config: AiConfig, task: VideoGenerationTask, options?: RequestOptions): Promise<VideoGenerationTaskState> {
     try {
-        const video = unwrapVideoResponse((await axios.get<ApiVideoResponse>(aiApiUrl(config, `/videos/${task.id}`), { headers: aiHeaders(config), signal: options?.signal })).data);
+        const endpoint = aiApiUrl(config, `/videos/${task.id}`);
+        const request = { headers: aiHeaders(config), signal: options?.signal, timeout: 10000 };
+        const video = unwrapVideoResponse((await axios.get<ApiVideoResponse>(endpoint, request)).data);
+        if (video.status === "failed" && video.recoverable) {
+            if (!options?.retrieve) return { status: "failed", recoverable: true, error: (video.error?.message || "视频尚未取回") + "，可重新取回" };
+            await axios.post(endpoint + "/retrieve", null, request);
+            options.onProgress?.({ progress: 88, stageText: "正在原 Muse 对话中查找成片…" });
+            return { status: "pending" };
+        }
         const museMeta = {
             museThreadUrl: video.thread_url || undefined,
             museAccountId: video.account || undefined,
@@ -306,8 +350,9 @@ async function pollOpenAIVideoTask(config: AiConfig, task: VideoGenerationTask, 
         if (url) {
             options?.onProgress?.({
                 progress: 95,
-                stageText: "视频已回传至本地服务，正在加载大文件至画布播放器（请稍候）...",
+                stageText: "视频已保存，正在打开播放器…",
             });
+            if (options?.directPlayback && isLocalMuseVideo(url)) return { status: "completed", result: { url, ...museMeta } };
             return { status: "completed", result: { ...(await videoResultFromUrl(url, options)), url, ...museMeta } };
         }
         if (video.status === "completed") {
@@ -337,17 +382,24 @@ async function pollOpenAIVideoTask(config: AiConfig, task: VideoGenerationTask, 
         }
         return { status: "pending" };
     } catch (error) {
+        if (isVideoTaskFailed(error)) throw error;
+        if (axios.isAxiosError(error) && [401, 403, 404].includes(error.response?.status || 0)) {
+            return { status: "failed", recoverable: true, error: error.response?.status === 404 ? "找不到原视频任务，请检查号池记录" : "号池认证失败，请检查配置后重新取回" };
+        }
         throw new Error(readAxiosError(error, apiText("videoTaskQueryFailed")));
     }
 }
 
 async function videoResultFromUrl(url: string, options?: RequestOptions): Promise<VideoGenerationResult> {
     try {
-        const response = await axios.get<Blob>(withLocalProxy(url), { responseType: "blob", signal: options?.signal });
+        const response = await axios.get<Blob>(withLocalProxy(url), { responseType: "blob", signal: options?.signal, timeout: isLocalMuseVideo(url) ? 10000 : undefined });
         await assertVideoBlob(response.data);
         return { blob: response.data };
     } catch (error) {
         if (axios.isCancel(error) || options?.signal?.aborted) throw error;
+        if (isLocalMuseVideo(url) && axios.isAxiosError(error) && error.response?.status === 404) {
+            throw videoTaskFailed("Muse 已完成，但本地视频文件不存在，请检查号池媒体目录");
+        }
         return { url, mimeType: "video/mp4" };
     }
 }
@@ -481,20 +533,37 @@ function normalizeVideoResolution(value: string) {
 export async function openMuseInspectWindow(
     config: AiConfig,
     params: { taskId?: string; accountId?: string; threadUrl?: string },
+    wait?: { signal: AbortSignal; onProgress: (progress?: number) => void; onOpening: () => void },
 ): Promise<{ ok: boolean; id?: string; url?: string }> {
     const selectedModel = (config.model || config.videoModel || config.imageModel || "muse-video").trim();
     const requestConfig = resolveModelRequestConfig(config, selectedModel);
     // 旧版号池在缺少线程时会打开首页，先核对选中卡片的任务。
-    if (params.taskId) {
-        const response = await axios.get<ApiVideoResponse>(aiApiUrl(requestConfig, `/videos/${encodeURIComponent(params.taskId)}`), {
-            headers: aiHeaders(requestConfig), timeout: 10000,
-        });
-        const task = unwrapVideoResponse(response.data);
-        params = { taskId: params.taskId, accountId: task.account, threadUrl: task.thread_url };
-    }
-    if ((params.taskId || params.threadUrl) && (!params.accountId || !/^https:\/\/muse\.ai\/thread\/(?!new(?:[/?#]|$))[\w-]+\/?(?:[?#].*)?$/.test(params.threadUrl || ""))) {
+    const validThread = (url?: string) => /^https:\/\/muse\.ai\/thread\/(?!new(?:[/?#]|$))[\w-]+\/?(?:[?#].*)?$/.test(url || "");
+    const taskId = params.taskId;
+    if (taskId) {
+        const url = aiApiUrl(requestConfig, `/videos/${encodeURIComponent(taskId)}`);
+        while (true) {
+            const response = await axios.get<ApiVideoResponse>(url, {
+                headers: aiHeaders(requestConfig), timeout: 10000, signal: wait?.signal,
+            });
+            const task = unwrapVideoResponse(response.data);
+            if (task.id && task.id !== taskId) throw new Error("返回的任务与选中视频不匹配");
+            if (task.account && validThread(task.thread_url)) {
+                params = { taskId, accountId: task.account, threadUrl: task.thread_url };
+                break;
+            }
+            if (task.status === "failed" || task.status === "cancelled") throw new Error("任务已失败或取消，没有可打开的 Muse 对话");
+            if (!wait || !["queued", "pending", "processing", "running", "generating"].includes(task.status || "")) {
+                throw new Error("这张视频卡片没有可打开的 Muse 对话");
+            }
+            wait.onProgress(task.progress);
+            await delay(2000, wait.signal);
+        }
+    } else if (params.threadUrl && (!params.accountId || !validThread(params.threadUrl))) {
         throw new Error("这张卡片的 Muse 对话尚未就绪，请稍后再试");
     }
+    wait?.signal.throwIfAborted();
+    wait?.onOpening();
     const res = await axios.post<{ ok: boolean; id?: string; url?: string }>(
         aiApiUrl(requestConfig, "/muse/inspect"),
         {
@@ -502,7 +571,7 @@ export async function openMuseInspectWindow(
             account_id: params.accountId || undefined,
             thread_url: params.threadUrl || undefined,
         },
-        { headers: aiHeaders(requestConfig, "application/json"), timeout: 30000 },
+        { headers: aiHeaders(requestConfig, "application/json"), timeout: 30000, signal: wait?.signal },
     );
     return res.data;
 }
@@ -767,14 +836,14 @@ function delay(ms: number, signal?: AbortSignal) {
             reject(new DOMException("Aborted", "AbortError"));
             return;
         }
-        const timer = setTimeout(resolve, ms);
-        signal?.addEventListener(
-            "abort",
-            () => {
-                clearTimeout(timer);
-                reject(new DOMException("Aborted", "AbortError"));
-            },
-            { once: true },
-        );
+        const abort = () => {
+            clearTimeout(timer);
+            reject(new DOMException("Aborted", "AbortError"));
+        };
+        const timer = setTimeout(() => {
+            signal?.removeEventListener("abort", abort);
+            resolve();
+        }, ms);
+        signal?.addEventListener("abort", abort, { once: true });
     });
 }

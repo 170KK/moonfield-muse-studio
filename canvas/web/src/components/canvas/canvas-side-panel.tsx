@@ -567,7 +567,7 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({ onInsert, theme }: { onI
                         parentId = cached;
                     } else {
                         const existing = folders.find((f) => (f.parentId || undefined) === parentId && f.name === part);
-                        const id = existing ? existing.id : addFolder(part, parentId);
+                        const id: string = existing ? existing.id : addFolder(part, parentId);
                         if (id) {
                             pathMap.set(accum, id);
                             setExpandedFolders((prev) => ({ ...prev, [id]: true }));

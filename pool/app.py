@@ -208,9 +208,8 @@ class AccountPoolManager:
                         self.mark_busy(acc["id"])
                         return acc
 
-                live = [a for a in self.store.accounts if a.get("enabled", True) and a.get("cookies")]
-                if not live:
-                    raise MuseAuthError("没有可用账号，请先在管理页面导入 cookie")
+                if not account_id and not self.store.assignable_accounts():
+                    raise MuseAuthError("没有可用的 Muse 账号，请在号池中重新登录异常账号或添加账号")
 
                 self.cond.wait(timeout=0.5 if remaining is None else min(remaining, 0.5))
 
@@ -1324,6 +1323,14 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 deadline += waited
             _generation_callback(on_queue, queued)
 
+    submitted = False
+
+    def video_progress(p, stage_text="", thread_url=""):
+        nonlocal submitted
+        submitted = submitted or p >= 20
+        if on_progress:
+            engine._emit_progress(on_progress, p, stage_text, thread_url)
+
     cur_acc = lease(account_id=account_id, preferred_id=None, rotate=True)
     if deadline is None:
         deadline = time.monotonic() + max(1, timeout)
@@ -1338,6 +1345,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 if last_exc is not None:
                     raise last_exc
                 raise MuseGenerationError("生成时限已到（不含排队时间），已停止等待")
+            if attempt > 0 and submitted:
+                raise last_exc
             if attempt > 0:
                 old_id = cur_acc["id"] if cur_acc else None
                 if old_id:
@@ -1361,7 +1370,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 if remaining <= 0:
                     raise MuseGenerationError("生成准备超时（不含排队时间），尚未发送本次提示词")
                 refs = list(reference_images or [])
-                if kind == "followup":
+                if kind == "retrieve":
+                    res = engine.retrieve_video(cur_acc, thread_url, prompt, remaining)
+                elif kind == "followup":
                     all_refs = list(refs) if refs else ([reference_image] if reference_image else [])
                     res = engine.chat_turn(
                         cur_acc["cookies"],
@@ -1382,12 +1393,17 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                         engine_kwargs["reference_images"] = refs
                     res = engine.generate(cur_acc["cookies"], prompt, expect=kind,
                                           timeout=remaining, expires=cur_acc.get("cookies_exp"),
-                                          account_id=cur_acc["id"], on_progress=on_progress,
+                                          account_id=cur_acc["id"], on_progress=video_progress if kind == "video" else on_progress,
                                           reference_image=reference_image,
                                           thread_url=thread_url, allow_text_only=allow_text_only,
                                           **engine_kwargs)
                 store.mark(cur_acc["id"], True, "")
                 _sync_cookies(cur_acc["id"])
+                if kind == "video" and not thread_url:
+                    try:
+                        engine.park_chat_context(cur_acc["id"])
+                    except Exception as exc:
+                        log.warning("Warm video cleanup: %s", type(exc).__name__)
                 return res, cur_acc["id"]
             except MuseNeedInputError as exc:
                 exc.account_id = cur_acc["id"]
@@ -1787,7 +1803,7 @@ async def create_video(request: Request, _=Depends(auth)):
             store.update_task(
                 task["id"],
                 progress=15,
-                stage_text="已分配 Muse 账号，正在上传参考素材并发送生成指令...",
+                stage_text="已分配账号，正在连接 Muse…",
             )
         try:
             def prog_cb(p, stage_text: str = "", thread_url: str = ""):
@@ -1800,18 +1816,7 @@ async def create_video(request: Request, _=Depends(auth)):
                                           reference_images=ref_images, on_acquired=_on_acquired, on_account=timing.account,
                                           on_queue=timing.queued, on_error=timing.error,
                                           thread_url=req.thread_url or None)
-            vurl = media_url(res["filename"])
-            store.update_task(task["id"], status="completed", progress=100, stage_text="", account=acc_id,
-                              **timing.finish(),
-                              url=vurl,
-                              thread_url=res.get("thread_url") or task.get("thread_url") or "",
-                              reply_text=res.get("reply_text") or "",
-                              video={"url": vurl},
-                              result={"url": vurl,
-                                      "filename": res["filename"],
-                                      "bytes": res["size"], "kind": res["kind"],
-                                      "thread_url": res.get("thread_url") or "",
-                                      "reply_text": res.get("reply_text") or ""})
+            _finish_video(task, res, acc_id, **timing.finish())
         except MuseNeedInputError as exc:
             store.update_task(
                 task["id"], status="needs_input",
@@ -1832,6 +1837,53 @@ async def create_video(request: Request, _=Depends(auth)):
             "progress": 10, "created_at": task["created_at"]}
 
 
+def _finish_video(task, result, account, **timing):
+    url = media_url(result["filename"])
+    thread_url = result.get("thread_url") or task.get("thread_url") or ""
+    reply = result.get("reply_text") or task.get("reply_text") or ""
+    store.update_task(task["id"], status="completed", progress=100, stage_text="", account=account,
+                      error=None, url=url, thread_url=thread_url, reply_text=reply, video={"url": url},
+                      result={"url": url, "filename": result["filename"], "bytes": result["size"],
+                              "kind": result["kind"], "thread_url": thread_url, "reply_text": reply}, **timing)
+
+
+def _can_retrieve(task):
+    return bool(task.get("kind") == "video" and task.get("account") and (task.get("api_prompt") or "").strip()
+                and re.fullmatch(r"https://muse\.ai/thread/(?!new$)[\w-]+", task.get("thread_url") or ""))
+
+
+_retrieve_lock = threading.Lock()
+
+
+@app.post("/v1/videos/{task_id}/retrieve")
+def retrieve_video(task_id: str, _=Depends(auth)):
+    with _retrieve_lock:
+        task = store.get_task(task_id)
+        if not task or task.get("kind") != "video":
+            raise HTTPException(404, "原视频任务不存在")
+        name = (task.get("result") or {}).get("filename")
+        if task["status"] == "completed" and name and not os.path.isfile(os.path.join(CFG.media_dir, name)) and _can_retrieve(task):
+            store.update_task(task_id, status="failed", url=None, result=None, video=None)
+        if task["status"] in ("queued", "processing", "completed"):
+            return {"status": task["status"]}
+        if task["status"] != "failed" or not _can_retrieve(task):
+            raise HTTPException(409, "没有可核对的原对话")
+        store.update_task(task_id, status="queued", error=None, progress=85, stage_text="等待原账号空闲，准备取回…")
+
+    def worker():
+        try:
+            result, aid = _run_generation(task["api_prompt"], "retrieve", 120,
+                account_id=task["account"], thread_url=task["thread_url"],
+                on_acquired=lambda: store.update_task(task_id, status="processing", progress=88,
+                                                     stage_text="正在原 Muse 对话中查找视频…"))
+            _finish_video(task, result, aid)
+        except Exception as exc:
+            store.update_task(task_id, status="failed", error=str(exc), stage_text="")
+
+    threading.Thread(target=worker, daemon=True).start()
+    return {"status": "queued"}
+
+
 @app.get("/v1/videos/{task_id}")
 @app.get("/v1/videos/generations/{task_id}")
 def get_video(task_id: str, _=Depends(auth)):
@@ -1844,6 +1896,12 @@ def get_video(task_id: str, _=Depends(auth)):
         out["status"] = "completed"
     if out.get("status") == "completed":
         out["progress"] = 100
+        name = (out.get("result") or {}).get("filename")
+        if name and not os.path.isfile(os.path.join(CFG.media_dir, name)):
+            out.update(status="failed", error="本地视频文件不存在")
+            if _can_retrieve(out):
+                out["recoverable"] = True
+            return {**out, "url": None, "video": None, "error": {"message": out["error"]}}
     elif out.get("status") == "processing":
         # Progress reports observed milestones only; Muse exposes no percentage.
         out["progress"] = max(out.get("progress", 0) or 0, 15)
@@ -1855,8 +1913,10 @@ def get_video(task_id: str, _=Depends(auth)):
         if "video" not in out:
             out["video"] = {"url": vurl}
     # [Muse Studio] OpenAI 风格错误对象，画布读取 error.message
-    if out.get("status") == "failed" and isinstance(out.get("error"), str):
-        out["error"] = {"message": out["error"]}
+    if out.get("status") == "failed":
+        out["recoverable"] = _can_retrieve(out)
+        if isinstance(out.get("error"), str):
+            out["error"] = {"message": out["error"]}
     return out
 
 
@@ -4022,29 +4082,8 @@ async def run_keepalive_all(force: bool = False) -> dict:
 
 
 def _warmup_browser_sync():
-    """后台静默预热浏览器与首个可用账号的 WebSocket 隧道，使重启后首条请求也秒回。"""
-    if getattr(engine, "current_acc_id", None) and engine.page is not None:
-        return
-    if not GEN_LOCK.acquire(blocking=False):
-        return
-    acc = None
-    try:
-        acc = ACCOUNT_POOL.acquire(rotate=False, timeout=0.1, record_use=False)
-        log.info("【浏览器预热】正在后台预热账号 %s (%s) 的热备标签页...", acc.get("label"), acc["id"])
-        _bind_account_proxy(acc)
-        refreshed = _renew_and_persist(acc["id"], wake_vm=True, force=False) or acc
-        engine.start()
-        engine.ensure_page(refreshed["cookies"], refreshed.get("cookies_exp"), account_id=acc["id"])
-        log.info("【浏览器预热】账号 %s (%s) 热备标签页与 WebSocket 已就绪", acc.get("label"), acc["id"])
-    except Exception as exc:  # noqa: BLE001
-        log.warning("【浏览器预热】预热异常: %s", exc)
-    finally:
-        # Warmup runs in a worker thread; do not retain its account reservation or page.
-        engine.close_current_page()
-        _clear_account_proxy()
-        if acc:
-            ACCOUNT_POOL.release(acc["id"])
-        GEN_LOCK.release()
+    # Only start Chrome. A throwaway page would hold the account until navigation completes.
+    engine.start()
 
 
 async def _keepalive_loop():
@@ -4360,7 +4399,9 @@ async def admin_repo_push(payload: dict = Body(default={}), _=Depends(auth)):
 async def _startup():
     for task in list(store.tasks.values()):
         if task.get("kind") in ("image", "video") and task.get("status") in ("queued", "processing"):
-            store.update_task(task["id"], status="failed", error="服务重启中断了任务，请重新提交")
+            store.update_task(task["id"], status="failed", error="服务重启中断了任务，请先在 Muse 核对是否已生成")
+            if _can_retrieve(task):
+                retrieve_video(task["id"])
     if not CFG.api_key:
         import secrets
         new_key = "m2a_" + secrets.token_hex(24)
